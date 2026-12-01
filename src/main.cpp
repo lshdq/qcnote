@@ -3358,6 +3358,10 @@ bool g_stDlDefaultHidden = false, g_stDlToggleShow = false, g_stDlItems = false;
 bool g_stDlClickActivate = false, g_stDlDragWidth = false, g_stDlDragEsc = false;
 bool g_stDlDragClamp = false, g_stDlOverflowScroll = false, g_stDlEmptyPanel = false;
 bool g_stDlWelcomeSync = false, g_stDlThemeFlip = false;
+bool g_stDlPaintPixels = false;  // 真实 WM_PAINT 终态像素（面板绘制隔离接线守卫）
+// 采样助手定义在 CaptureClientPixel 之后（对齐 SampleThemePixels 位置）；阶段机
+// 在其之前，故前向声明
+bool SampleDocListPanelPixels();
 int g_stDocListWidthCb = -1;      // 最近一次 onWidthChanged 参数（生产接线采样）
 int g_stDocListWidthCbCount = 0;  // onWidthChanged 触发计数（生产接线采样）
 std::wstring g_docListDetail;     // 各阶段采样明细（失败定位；写 <结果文件>.detail.txt）
@@ -3401,6 +3405,9 @@ void WriteDocListSelftestResult() {
          &g_stDlWelcomeSync},
         {"TC-009 theme flip repaints panel without crash, visibility unchanged",
          &g_stDlThemeFlip},
+        {"flicker-fix: real WM_PAINT end-state pixels (active row / panel bg / "
+         "right separator) after panel paint isolation",
+         &g_stDlPaintPixels},
     };
     bool all = true;
     std::ofstream f(out, std::ios::trunc);
@@ -3470,9 +3477,14 @@ void RunDocListSelftestStage() {
                  !g_docList.item(1).modified && g_docList.activeIndex() == 1;
         }
         g_stDlItems = ok;
+        // 真实 WM_PAINT 终态像素采样（面板绘制隔离接线守卫：WM_PAINT 先把面板
+        // 矩形排除出标题栏/Tab/工具栏剪裁、恢复后面板独占绘制——恢复遗漏即红）
+        g_stDlPaintPixels = SampleDocListPanelPixels();
         g_docListDetail += L"[stage1] items=" + std::wstring(g_stDlItems ? L"1" : L"0") +
                            L" count=" + std::to_wstring(g_docList.count()) +
-                           L" active=" + std::to_wstring(g_docList.activeIndex()) + L"\n";
+                           L" active=" + std::to_wstring(g_docList.activeIndex()) +
+                           L" paintPixels=" + std::wstring(g_stDlPaintPixels ? L"1" : L"0") +
+                           L"\n";
         PostMessageW(g_mainWindow, kMsgDocListSelftestStage, 0, 0);
     } else if (g_docListStage == 2) {
         g_docListStage = 3;
@@ -4669,6 +4681,73 @@ bool SampleThemePixels(uint32_t titleExp, uint32_t toolbarExp, uint32_t contentE
                    static_cast<unsigned>(s.expected & 0xFFFFFFu),
                    static_cast<unsigned>(got & 0xFFFFFFu), captured ? 1 : 0);
         g_themeDetail += buf;
+    }
+    return ok;
+}
+
+// 文档列表面板真实 WM_PAINT 终态像素采样（闪烁修复 R2：面板绘制隔离接线守卫）。
+// WM_PAINT 在面板可见时先把面板矩形排除出标题栏/Tab/工具栏的剪裁区、恢复后由
+// 面板独占绘制——若恢复遗漏，面板区域无任何组件落笔（TitleBar 清底亦被排除），
+// 采样不到面板配色；排除矩形若偏大，右缘分隔线亦画不到。三点采样：活动行右缘
+//（文字区外）= toolbarBackground、条目下方空白 = titleBarBackground、右缘 1px =
+// border（期望色恒经 CurrentPalette 取，主题无关）。采样手法与首帧竞态防御对齐
+// SampleThemePixels（UpdateWindow 同步重绘 → PrintWindow 抓取 → 逐样泵消息重试）
+bool SampleDocListPanelPixels() {
+    const ui::DocListGeometry geo = g_docList.geometryForTest();
+    const int active = g_docList.activeIndex();
+    if (active < 0 || active >= static_cast<int>(geo.items.size()) ||
+        geo.panel.right <= geo.panel.left) {
+        return false;
+    }
+    const ui::ThemePalette& pal = ui::CurrentPalette();
+    const RECT& row = geo.items[static_cast<size_t>(active)];
+    const int rowCy = static_cast<int>(row.top + row.bottom) / 2;
+    // 右缘内缩 6 < RightPadding(10)：采样点恒落在标签矩形（右界 = row.right −
+    // RightPadding）之外的右内边距区，与条目文件名长度无关（超长名 DT_END_ELLIPSIS
+    // 亦止于标签右界）
+    const int inset = ui::Scale(6, ui::WindowDpi(g_mainWindow));
+    struct Sample {
+        const char* name;
+        POINT pt;
+        uint32_t expected;
+    };
+    const Sample samples[] = {
+        {"activeRow", {static_cast<LONG>(static_cast<int>(row.right) - inset), rowCy},
+         pal.toolbarBackground},
+        {"panelBg",
+         {static_cast<LONG>((static_cast<int>(geo.panel.left) +
+                             static_cast<int>(geo.panel.right)) /
+                            2),
+          static_cast<LONG>(static_cast<int>(geo.panel.top) + 5 * geo.itemHeight +
+                            geo.itemHeight / 2)},
+         pal.titleBarBackground},
+        {"separator", {static_cast<LONG>(static_cast<int>(geo.panel.right) - 1), rowCy},
+         pal.border},
+    };
+    bool ok = true;
+    for (const Sample& s : samples) {
+        uint32_t got = 0;
+        bool captured = false;
+        bool match = false;
+        for (int attempt = 0; attempt < 30 && !match; ++attempt) {
+            UpdateWindow(g_mainWindow);  // 同步刷新后采样
+            captured = CaptureClientPixel(g_mainWindow, s.pt.x, s.pt.y, got);
+            match = captured && (got & 0xFFFFFFu) == (s.expected & 0xFFFFFFu);
+            if (!match) {
+                MSG m;
+                while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+                Sleep(10);
+            }
+        }
+        ok = ok && match;
+        wchar_t buf[128];
+        swprintf_s(buf, L"[%hs] exp=%06X got=%06X captured=%d\n", s.name,
+                   static_cast<unsigned>(s.expected & 0xFFFFFFu),
+                   static_cast<unsigned>(got & 0xFFFFFFu), captured ? 1 : 0);
+        g_docListDetail += buf;
     }
     return ok;
 }
@@ -6016,9 +6095,28 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         //（无文档；内容区已左内缩，不覆盖面板）→ 状态栏 → E2 边界线最后画。
         // 编辑区由 Scintilla 子窗口自绘（WS_CLIPCHILDREN 保证父窗口绘制不覆盖
         // 子窗口）；面板不可见时 paint no-op（欢迎页/编辑区铺满全内容区）
+        //
+        // 面板绘制隔离：TitleBar::paint 第一步以 contentBackground 直填整个客户区
+        //（编辑区是子窗口被 WS_CLIPCHILDREN 裁掉，面板是唯一裸露在父窗口绘制下
+        // 的内容区自绘组件）——不隔离则每次 WM_PAINT 先把面板清成内容区底色、再由
+        // 面板 BitBlt 画回，两步间的空白帧即悬停/滚动时的闪烁，面板自身的内存 DC
+        // 双缓冲消除不了外部清底。故面板可见时在标题栏/Tab/工具栏绘制期间把面板
+        // 矩形排除出剪裁区，随后恢复完整更新区由面板独占绘制（其 BitBlt 覆盖整个
+        // 面板矩形；后续欢迎页已左内缩、状态栏仅条带、边界线最后画均不触碰面板）。
+        // SaveDC 失败时不隔离（退化为可闪但终态正确）
+        const int saved = SaveDC(dc);
+        if (saved > 0 && g_docList.visible()) {
+            const RECT panel = g_docList.panelRect();
+            if (panel.right > panel.left && panel.bottom > panel.top) {
+                ExcludeClipRect(dc, panel.left, panel.top, panel.right, panel.bottom);
+            }
+        }
         g_titleBar.paint(dc, client, g_windowActive, IsZoomed(hwnd) != FALSE);
         g_tabs.paint(dc);
         g_toolbar.paint(dc, client);
+        if (saved > 0) {
+            RestoreDC(dc, saved);  // 恢复完整更新区：面板由下方 paint 独占绘制
+        }
         g_docList.paint(dc);
         if (g_tabs.count() == 0) {
             g_welcome.paint(dc, client);

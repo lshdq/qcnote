@@ -1,8 +1,11 @@
 // 文档列表面板实现。几何为纯函数（单测直接覆盖）；条目行高恒定，无需按条目
 // 测量文本（超宽 DT_END_ELLIPSIS 截断，测量仅 ● 标记一次），字体随 DPI 惰性
-// 重建；绘制全 GDI，与主窗口同一 WM_PAINT 内直接落笔（WM_ERASEBKGND 已禁，
-// 无闪烁）。颜色一律 CurrentPalette() 动态取（半透明 token 经 BlendOver 与面板
-// 底色预合成）；全部尺寸经 Scale(dpi)（dpi 来自 layout 传入，唯一权威来源）。
+// 重建；绘制全 GDI，与主窗口同一 WM_PAINT 内落笔——面板经内存 DC 双缓冲后一次
+// BitBlt 上屏（禁 WM_ERASEBKGND 只消除系统擦底闪白；直接画屏幕 DC 时「整面板
+// FillRect 清底 → 逐行 FillRect/DrawTextW 画回」两步间仍有只有底色的空白帧，
+// 悬停切行/滚动的高频整面板重绘下肉眼可见闪烁；对齐 statusbar/titlebar 范式）。
+// 颜色一律 CurrentPalette() 动态取（半透明 token 经 BlendOver 与面板底色预合成）；
+// 全部尺寸经 Scale(dpi)（dpi 来自 layout 传入，唯一权威来源）。
 //
 // 分隔条拖拽（宽度语义）：down 记录起始逻辑宽 + 起点并 SetCapture（失败不阻塞
 // ——headless/selftest 下捕获可能不可用，无捕获时由再次交互/取消路径自然收口）；
@@ -73,6 +76,44 @@ void drawArrowGlyph(HDC dc, const RECT& btn, bool up, COLORREF color) {
     SelectObject(dc, old);
     DeleteObject(brush);
 }
+
+// 面板内存渲染表面（RAII，GDI 对象严格清理；与 statusbar.cpp 的 MemRenderSurface
+// 同手法）：构造兼容 DC + 位图并选入，失败时构造内自清理（ok() == false）；析构
+// 先复原默认位图再逐个删除（选入中的位图不可 DeleteObject）。位图须与传入的
+// 原 DC 兼容（新建兼容 DC 的默认位图是 1×1 单色，不能作兼容基准）。面板面积小，
+// per-call 创建/销毁即可（不做常驻缓存，避免失效管理复杂度）
+class PanelMemSurface {
+public:
+    PanelMemSurface(HDC compatibleWith, int w, int h) {
+        if (compatibleWith && w > 0 && h > 0) {
+            dc_ = CreateCompatibleDC(compatibleWith);
+            bmp_ = dc_ ? CreateCompatibleBitmap(compatibleWith, w, h) : nullptr;
+            if (ok()) {
+                oldBmp_ = SelectObject(dc_, bmp_);
+            } else {
+                cleanup();
+            }
+        }
+    }
+    ~PanelMemSurface() { cleanup(); }
+    PanelMemSurface(const PanelMemSurface&) = delete;
+    PanelMemSurface& operator=(const PanelMemSurface&) = delete;
+    bool ok() const { return dc_ != nullptr && bmp_ != nullptr; }
+    HDC dc() const { return dc_; }
+
+private:
+    void cleanup() {
+        if (dc_ && oldBmp_) SelectObject(dc_, oldBmp_);
+        oldBmp_ = nullptr;
+        if (bmp_) DeleteObject(bmp_);
+        bmp_ = nullptr;
+        if (dc_) DeleteDC(dc_);
+        dc_ = nullptr;
+    }
+    HDC dc_ = nullptr;
+    HBITMAP bmp_ = nullptr;
+    HGDIOBJ oldBmp_ = nullptr;
+};
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -1067,9 +1108,33 @@ void DocListPanel::paint(HDC dc) {
     if (pr.right <= pr.left || pr.bottom <= pr.top) {
         return;
     }
+    ensureFonts();
+    const int w = static_cast<int>(pr.right) - static_cast<int>(pr.left);
+    const int h = static_cast<int>(pr.bottom) - static_cast<int>(pr.top);
+
+    // 内存 DC 双缓冲：清底与逐行填充/写字全部在面板尺寸的内存位图上完成后一次
+    // BitBlt 上屏——直接画屏幕 DC 时「整面板 FillRect 清底 → 逐行 FillRect/
+    // DrawTextW 画回」两步间存在只有底色的空白帧，悬停切行/滚轮/拖滑块的高频
+    // 整面板重绘下肉眼可见闪烁（对齐 statusbar.cpp 的 MemRenderSurface 手法）。
+    // 视口原点平移后绘制主体沿用客户区坐标；画完复位原点再 BitBlt（源坐标回到
+    // 位图 (0,0)）。表面创建失败回退直绘（防御，仅覆盖罕见失败场景）
+    PanelMemSurface mem(dc, w, h);
+    if (mem.ok()) {
+        HDC memDc = mem.dc();
+        SetViewportOrgEx(memDc, -static_cast<int>(pr.left), -static_cast<int>(pr.top), nullptr);
+        drawPanelContent(memDc, g);
+        SetViewportOrgEx(memDc, 0, 0, nullptr);
+        BitBlt(dc, static_cast<int>(pr.left), static_cast<int>(pr.top), w, h, memDc, 0, 0,
+               SRCCOPY);
+    } else {
+        drawPanelContent(dc, g);
+    }
+}
+
+void DocListPanel::drawPanelContent(HDC dc, const DocListGeometry& g) {
+    const RECT& pr = g.panel;
     const ThemePalette& pal = CurrentPalette();
     const UINT dpi = dpi_;
-    ensureFonts();
 
     // —— 面板底色（titleBarBackground：比内容区深一档的侧栏表面，与标题栏同源）——
     HBRUSH bg = CreateSolidBrush(ToColorRef(pal.titleBarBackground));
@@ -1077,7 +1142,8 @@ void DocListPanel::paint(HDC dc) {
     DeleteObject(bg);
 
     SaveDC(dc);
-    // 裁剪到面板本体：滚动半出条目不溢画到编辑区/工具栏
+    // 裁剪到面板本体：滚动半出条目不溢画到编辑区/工具栏（内存路径下视口原点
+    // 已平移，逻辑坐标裁剪即位图全域；直绘回退路径下防溢画）
     IntersectClipRect(dc, pr.left, pr.top, pr.right, pr.bottom);
 
     // —— 滚动条（轨道+按钮+滑块；先画，条目区与其无重叠）——

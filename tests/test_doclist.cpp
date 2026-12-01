@@ -4,7 +4,9 @@
 // 无障碍名称、右键菜单模型复用（BuildTabContextMenu hasPath 置灰）、组件级
 // 状态机（布局切片与宽度钳制/幂等/收缩自动钳/setItems 保留 active/激活滚入
 // 可视区/越界钳制/同值短路/命中三函数/点击激活/滚轮消费语义/滚动条箭头-轨道-
-// 滑块拖拽/分隔条拖拽实时-Esc-提交-捕获丢失-失焦收口/拖拽中 leave 不取消）。
+// 滑块拖拽/分隔条拖拽实时-Esc-提交-捕获丢失-失焦收口/拖拽中 leave 不取消）
+// 及 paint() 像素断言（闪烁修复：内存 DC 双缓冲输出逐点与色板一致、BitBlt 范围
+// = panelRect、半出行不溢出、目标 DC 剪裁被遵守）。
 // 无窗口夹具（对齐 test_tabs 手法）：数据接口/几何/交互不依赖宿主窗口，
 // invalidateArea 对空 hwnd 安全返回；坐标从 geometryForTest 查询推导。
 #include <catch2/catch_test_macros.hpp>
@@ -724,4 +726,249 @@ TEST_CASE("DocListPanel：右键条目不激活（TC-007 组件语义；无宿�
     p.onRButtonDown({100, 60});
     CHECK(p.activeIndex() == 0);
     CHECK(calls == 0);
+}
+
+// ---------------------------------------------------------------------------
+// paint() 像素断言（文档列表面板闪烁修复）：paint 经内存 DC 双缓冲后一次 BitBlt
+// 上屏——断言双缓冲输出逐点与色板一致（底色/活动行/活动指示条/悬停行/● 标记/
+// 滚动条轨道·滑块·箭头区/右缘分隔线，浅深两主题）、BitBlt 范围严格 = panelRect
+//（面板外哨兵像素不被触碰）、半出条目不溢出面板、目标 DC 剪裁区被遵守
+//（BeginPaint 部分更新区场景）。无窗口夹具（paint 仅依赖 layout/visible 几何与
+// GetDC(nullptr) 字体测量，对齐 test_ui.cpp 工具栏内存 DC 手法）。
+// 「屏幕 DC 只接收一次 BitBlt」为结构性质由代码审查核对；视觉闪烁消除由真机
+// 人工验收（自动化无法断言）；回退直绘路径无法在单测中强制失败，未覆盖。
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr COLORREF kPaintSentinel = RGB(255, 0, 255);  // 洋红：两套色板均无（theme.cpp 核对）
+
+// 内存画布 RAII：屏幕 DC 兼容位图，构造即预填哨兵色；析构复原/删除/释放成对
+struct MemCanvas {
+    HDC screen = nullptr;
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old = nullptr;
+    int w = 0;
+    int h = 0;
+    MemCanvas(int width, int height) : w(width), h(height) {
+        screen = GetDC(nullptr);
+        if (!screen) return;
+        dc = CreateCompatibleDC(screen);
+        if (!dc) return;
+        bmp = CreateCompatibleBitmap(screen, w, h);
+        if (!bmp) return;
+        old = SelectObject(dc, bmp);
+        HBRUSH br = CreateSolidBrush(kPaintSentinel);
+        RECT all{0, 0, w, h};
+        FillRect(dc, &all, br);
+        DeleteObject(br);
+    }
+    ~MemCanvas() {
+        if (dc && old) SelectObject(dc, old);
+        if (bmp) DeleteObject(bmp);
+        if (dc) DeleteDC(dc);
+        if (screen) ReleaseDC(nullptr, screen);
+    }
+    MemCanvas(const MemCanvas&) = delete;
+    MemCanvas& operator=(const MemCanvas&) = delete;
+    bool ok() const { return dc != nullptr && bmp != nullptr; }
+    COLORREF px(int x, int y) const { return GetPixel(dc, x, y); }
+    void refill() {
+        HBRUSH br = CreateSolidBrush(kPaintSentinel);
+        RECT all{0, 0, w, h};
+        FillRect(dc, &all, br);
+        DeleteObject(br);
+    }
+};
+
+// 像素夹具：内容区 {20,40,1020,460}（宽 1000 → 上界 333 ≥ 默认 200）→ 面板
+// {20,40,220,460}（宽 200、高 420 = 15 行恰满；16 行起溢出）；96 DPI
+constexpr RECT kPaintContent{20, 40, 1020, 460};
+constexpr RECT kPaintPanel{20, 40, 220, 460};
+// 画布 260×500：面板四周留边（左 20 / 上 40 / 右 40 / 下 40）供面板外哨兵断言
+constexpr int kCanvasW = 260;
+constexpr int kCanvasH = 500;
+
+DocListPanel MakePaintPanel(std::vector<DocListItem> items, int active) {
+    DocListPanel p;
+    p.layout(kPaintContent, 96);
+    p.setVisible(true);
+    p.setItems(std::move(items));
+    p.setActiveIndex(active);
+    REQUIRE(RectEq(p.panelRect(), kPaintPanel));
+    return p;
+}
+
+// 矩形内存在与 bg 不同的像素（文字/字形落笔证明）
+bool AnyPixelDiffers(const MemCanvas& c, const RECT& r, COLORREF bg) {
+    for (int y = r.top; y < r.bottom; ++y) {
+        for (int x = r.left; x < r.right; ++x) {
+            if (c.px(x, y) != bg) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+TEST_CASE("DocList paint：双缓冲输出逐点与色板一致（浅深两主题）+ 面板外哨兵存活",
+          "[doclist][paint]") {
+    MemCanvas canvas(kCanvasW, kCanvasH);
+    REQUIRE(canvas.ok());
+    const bool themeBefore = IsDarkTheme();
+    for (int round = 0; round < 2; ++round) {
+        SetTheme(round == 0);  // 深 → 浅
+        const ThemePalette& pal = CurrentPalette();
+        const COLORREF bg = ToColorRef(pal.titleBarBackground);
+        const COLORREF activeRow = ToColorRef(pal.toolbarBackground);
+        DocListPanel p = MakePaintPanel({{L"a", true}, {L"b", false}, {L"c", false}}, 1);
+        p.onMouseMove({100, 40 + 28 * 2 + 14});  // 悬停第 3 行（行右缘采样避开文字）
+        REQUIRE(p.hoverIndexForTest() == 2);
+        p.paint(canvas.dc);
+        // 底色：普通行右缘 / 条目下方空白
+        CHECK(canvas.px(200, 54) == bg);
+        CHECK(canvas.px(100, 40 + 5 * 28 + 14) == bg);
+        // 活动行（第 2 行）底色 + 左缘 3px 指示条；指示条右侧即活动行底色
+        CHECK(canvas.px(200, 40 + 28 + 14) == activeRow);
+        CHECK(canvas.px(21, 40 + 28 + 14) == ToColorRef(pal.accent));
+        CHECK(canvas.px(24, 40 + 28 + 14) == activeRow);
+        // 悬停行（第 3 行）= 底色叠 hover
+        CHECK(canvas.px(200, 40 + 56 + 14) ==
+              ToColorRef(BlendOver(pal.titleBarBackground, pal.hover)));
+        // ● 标记（第 1 行）字形落笔：标记区内存在非底色像素（标签自 x≈42 起，
+        // 扫描窗避开）
+        RECT markScan{26, 44, 40, 64};
+        CHECK(AnyPixelDiffers(canvas, markScan, bg));
+        // 标签文字落笔（第 2 行 "b"：标签区自 x = 20+10 = 30 起）
+        RECT labelScan{30, 44 + 28, 40, 64 + 28};
+        CHECK(AnyPixelDiffers(canvas, labelScan, activeRow));
+        // 右缘 1px 分隔线；其左一位为面板底色（空白区，无分隔条热区反馈）
+        CHECK(canvas.px(219, 250) == ToColorRef(pal.border));
+        CHECK(canvas.px(218, 250) == bg);
+        // 面板外四侧哨兵存活：BitBlt 范围严格 = panelRect，面板外不被触碰
+        CHECK(canvas.px(19, 250) == kPaintSentinel);
+        CHECK(canvas.px(220, 250) == kPaintSentinel);
+        CHECK(canvas.px(100, 39) == kPaintSentinel);
+        CHECK(canvas.px(100, 460) == kPaintSentinel);
+        canvas.refill();  // 复位哨兵供下一主题轮次
+    }
+    SetTheme(themeBefore);  // 恢复进程初始主题（用例隔离）
+}
+
+TEST_CASE("DocList paint：溢出滚动条轨道/滑块/箭头区着色与滚动后位移",
+          "[doclist][paint]") {
+    MemCanvas canvas(kCanvasW, kCanvasH);
+    REQUIRE(canvas.ok());
+    const ThemePalette& pal = CurrentPalette();
+    const COLORREF bg = ToColorRef(pal.titleBarBackground);
+    const COLORREF track = ToColorRef(BlendOver(pal.titleBarBackground, pal.hover));
+    const COLORREF thumb = ToColorRef(BlendOver(pal.titleBarBackground, pal.pressed));
+    DocListPanel p = MakePaintPanel(Items(30), 0);  // 30 行 → 溢出 420
+    DocListGeometry geo = p.geometryForTest();
+    REQUIRE(geo.overflow);
+    REQUIRE(RectEq(geo.scrollbar, 208, 40, 220, 460));
+    const int cx = 214;  // 滚动条中线
+    REQUIRE(static_cast<int>(geo.sbTrack.bottom) - 2 > geo.sbThumb.bottom);  // 轨道底部露出
+    const LONG oldThumbTop = geo.sbThumb.top;
+    p.paint(canvas.dc);
+    // 滑块中心 = 底色叠 pressed（无 hover/按下）
+    const int thumbCy = static_cast<int>(geo.sbThumb.top + geo.sbThumb.bottom) / 2;
+    CHECK(canvas.px(cx, thumbCy) == thumb);
+    // 轨道露出段 = 底色叠 hover
+    CHECK(canvas.px(cx, static_cast<int>(geo.sbTrack.bottom) - 2) == track);
+    // 上/下箭头按钮：未悬停 → 轨道色；角落像素避开居中三角字形
+    CHECK(canvas.px(static_cast<int>(geo.sbUp.left), static_cast<int>(geo.sbUp.top)) == track);
+    CHECK(canvas.px(static_cast<int>(geo.sbDown.left),
+                    static_cast<int>(geo.sbDown.bottom) - 1) == track);
+    // 条目区右界收缩：活动行 0 最右列（文字区外）仍为活动行底色，滚动条最左列为轨道色
+    CHECK(canvas.px(207, 54) == ToColorRef(pal.toolbarBackground));
+    CHECK(canvas.px(208, 54) == track);
+    // 滚轮下滚 3 行（84px）：活动行 0 滚出、首行变为行 3（普通行底色）；滑块下移
+    // → 旧滑块顶部位置露出轨道
+    REQUIRE(p.onMouseWheel(-WHEEL_DELTA));
+    REQUIRE(p.scrollOffsetForTest() == 3 * 28);
+    p.paint(canvas.dc);
+    geo = p.geometryForTest();
+    REQUIRE(RectEq(geo.items[3], 20, 40, 208, 68));
+    CHECK(canvas.px(200, 54) == bg);
+    REQUIRE(geo.sbThumb.top > oldThumbTop + 8);
+    CHECK(canvas.px(cx, static_cast<int>(oldThumbTop) + 4) == track);
+    // 滚动后面板外哨兵仍存活
+    CHECK(canvas.px(19, 250) == kPaintSentinel);
+    CHECK(canvas.px(220, 250) == kPaintSentinel);
+}
+
+TEST_CASE("DocList paint：半出条目不溢出面板（非整行滚动偏移）", "[doclist][paint]") {
+    MemCanvas canvas(kCanvasW, kCanvasH);
+    REQUIRE(canvas.ok());
+    const ThemePalette& pal = CurrentPalette();
+    DocListPanel p = MakePaintPanel(Items(30), 0);
+    const DocListGeometry geo = p.geometryForTest();
+    REQUIRE(geo.overflow);
+    // 滑块拖拽 dy=10 → 偏移 MulDiv(10, 420, 198) = 21（非 28 整数倍）→ 行 0 上半
+    // 悬于面板顶之上、底部行被面板底切割：无 hwnd 夹具下捕获不可用，组件安全
+    const int thumbCy = static_cast<int>(geo.sbThumb.top + geo.sbThumb.bottom) / 2;
+    p.onLButtonDown({214, thumbCy});
+    REQUIRE(p.hitItem({100, 54}) == 0);
+    p.onMouseMove({214, thumbCy + 10});
+    const int sc = p.scrollOffsetForTest();
+    REQUIRE(sc > 0);
+    REQUIRE(sc % 28 != 0);  // 非整行偏移
+    p.onLButtonUp({214, thumbCy + 10});
+    p.paint(canvas.dc);
+    // 面板紧上/紧下/左/右哨兵存活：裁剪到面板本体（内存位图即面板尺寸，越界笔画
+    // 天然不落地；直绘回退路径依赖 IntersectClipRect）
+    CHECK(canvas.px(100, 39) == kPaintSentinel);
+    CHECK(canvas.px(100, 460) == kPaintSentinel);
+    CHECK(canvas.px(19, 250) == kPaintSentinel);
+    CHECK(canvas.px(220, 250) == kPaintSentinel);
+    // 面板内仍是实绘（非哨兵、非未初始化位图）：顶部半行底色 / 滚动条轨道色
+    CHECK(canvas.px(100, 40) != kPaintSentinel);
+    CHECK(canvas.px(100, 459) != kPaintSentinel);
+    CHECK(canvas.px(214, static_cast<int>(geo.sbTrack.bottom) - 2) ==
+          ToColorRef(BlendOver(pal.titleBarBackground, pal.hover)));
+}
+
+TEST_CASE("DocList paint：目标 DC 剪裁区被遵守（部分更新区场景）", "[doclist][paint]") {
+    MemCanvas canvas(kCanvasW, kCanvasH);
+    REQUIRE(canvas.ok());
+    const ThemePalette& pal = CurrentPalette();
+    const COLORREF bg = ToColorRef(pal.titleBarBackground);
+    DocListPanel p = MakePaintPanel(Items(3), 0);
+    // 剪裁到面板下半（模拟 BeginPaint 部分更新区）
+    HRGN rgn = CreateRectRgn(20, 250, 220, 460);
+    REQUIRE(SelectClipRgn(canvas.dc, rgn) != ERROR);
+    DeleteObject(rgn);
+    p.paint(canvas.dc);
+    // 读像素前摘除剪裁区：GetPixel 对剪裁区外的点返回 CLR_INVALID（剪裁只需在
+    // paint 期间生效——BitBlt 遵守目标 DC 剪裁即本用例所证）
+    REQUIRE(SelectClipRgn(canvas.dc, nullptr) != ERROR);
+    // 上半：哨兵存活（未绘制）；下半：面板底色；下半面板外：哨兵存活
+    CHECK(canvas.px(100, 100) == kPaintSentinel);
+    CHECK(canvas.px(100, 300) == bg);
+    CHECK(canvas.px(100, 461) == kPaintSentinel);
+    CHECK(canvas.px(230, 300) == kPaintSentinel);
+}
+
+TEST_CASE("DocList paint：空表面板底色全覆盖且提示文字落笔", "[doclist][paint]") {
+    MemCanvas canvas(kCanvasW, kCanvasH);
+    REQUIRE(canvas.ok());
+    const ThemePalette& pal = CurrentPalette();
+    const COLORREF bg = ToColorRef(pal.titleBarBackground);
+    DocListPanel p = MakePaintPanel({}, -1);
+    const DocListGeometry geo = p.geometryForTest();
+    REQUIRE(!geo.overflow);
+    p.paint(canvas.dc);
+    CHECK(canvas.px(20, 40) == bg);
+    CHECK(canvas.px(218, 459) == bg);
+    CHECK(canvas.px(219, 459) == ToColorRef(pal.border));  // 分隔线照常
+    // 提示文字区 {listArea.left, top+12, listArea.right, top+12+28}：有字形落笔
+    RECT hint{20, 52, 220, 80};
+    CHECK(AnyPixelDiffers(canvas, hint, bg));
+    // 面板外哨兵
+    CHECK(canvas.px(19, 250) == kPaintSentinel);
+    CHECK(canvas.px(220, 250) == kPaintSentinel);
 }

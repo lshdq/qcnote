@@ -250,6 +250,10 @@ private:
     void endThumbDrag();
 
     // 绘制子程序
+    // drawPanelContent：面板全部内容的绘制主体（底色/滚动条/条目/分隔条反馈/右缘分隔线），
+    // 以客户区坐标在传入 DC 上落笔——paint() 的内存表面路径（视口原点平移后）与
+    // 创建失败时的直绘回退共用，保证两路径像素一致
+    void drawPanelContent(HDC dc, const DocListGeometry& g);
     void drawScrollbar(HDC dc, const DocListGeometry& g, const ThemePalette& pal, UINT dpi);
 
     void invalidateArea() const;
