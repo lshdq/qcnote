@@ -29,7 +29,7 @@ $ProgressPreference = 'SilentlyContinue'
 #   TC-006 前向兼容：真实会话 ini 移除 lineNumbers 键（旧格式）→ 启动
 #     恢复文档且行号默认显示。
 #   TC-007 双主题配色：SCI_STYLEGETFORE/BACK(STYLE_LINENUMBER) ==
-#     ToColorRef(pal.textPrimary / gutterBackground)，浅/深两轮，且行号边背景
+#     ToColorRef(pal.textSecondary / gutterBackground)，浅/深两轮，且行号边背景
 #     ≠ 正文底色（需求-行号区底色）。
 #   TC-P01/TC-P02 行号边距（需求-行号边距）：开启态
 #     SCI_GETMARGINLEFT == Scale(LineNumberPaddingX)、边宽 == 数字宽 + P
@@ -145,15 +145,15 @@ $MarginGutterGap  = 1
 
 # 行号左右边距 / 行号-正文间隙边宽（src/editor/scintillaedit.h editor_metrics::，逻辑 px）
 $LineNumberPaddingX = 4
-$GutterRightGapX    = 16
+$GutterRightGapX    = 8
 
-# 主题 token（src/ui/theme.cpp LightPalette/DarkPalette：textPrimary/gutterBackground/contentBackground）
-$LightTextPrimaryArgb = 0xFF212734
-$LightGutterBgArgb     = 0xFFA8B3C4
-$LightContentBgArgb    = 0xFFFFFFFF
-$DarkTextPrimaryArgb  = 0xFFE8EAF0
-$DarkGutterBgArgb      = 0xFF4A5364
-$DarkContentBgArgb     = 0xFF262B34
+# 主题 token（src/ui/theme.cpp LightPalette/DarkPalette：textSecondary/gutterBackground/contentBackground）
+$LightTextSecondaryArgb = 0xFF5C6678
+$LightGutterBgArgb       = 0xFFECEFF4
+$LightContentBgArgb      = 0xFFFFFFFF
+$DarkTextSecondaryArgb  = 0xFF9AA3B5
+$DarkGutterBgArgb       = 0xFF2B303A
+$DarkContentBgArgb      = 0xFF262B34
 
 # 菜单/标题栏度量（src/ui/menu.h menu_metrics、src/ui/theme.h metrics；逻辑 px）
 $MenuItemHeight  = 32
@@ -424,7 +424,7 @@ try {
     Assert-Cond 'TC-G01 间隙边类型 = SC_MARGIN_COLOUR(6)' ($gapType -eq $SC_MARGIN_COLOUR) "type=$gapType"
     Assert-Cond 'TC-G01 间隙边宽度 == Scale(GutterRightGapX, dpi)' ($gapW -eq $gapPx) "width=$gapW expect=$gapPx"
     Assert-Cond 'TC-G01 间隙边 mask == 0（不承接任何标记）' ($gapMask -eq 0) ("mask=0x{0:X8}" -f $gapMask)
-    Assert-Cond 'TC-G01 浅色：间隙边底色 = gutterBackground(#A8B3C4)' ($gapBack -eq (ToColorRef $LightGutterBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $gapBack, (ToColorRef $LightGutterBgArgb))
+    Assert-Cond 'TC-G01 浅色：间隙边底色 = gutterBackground(#ECEFF4)' ($gapBack -eq (ToColorRef $LightGutterBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $gapBack, (ToColorRef $LightGutterBgArgb))
     Assert-Cond 'TC-G01 行号边与间隙边宽度均 > 0（行号区整块可见）' (($gapW -gt 0) -and ($w1 -gt 0)) "margin0=$w1 margin1=$gapW"
 
     # ---- TC-004：宽度自适应（3 位最小 / 999→1000 加宽 / 清空回缩） ----
@@ -450,18 +450,18 @@ try {
     $wBack = Get-MarginWidth $sci
     Assert-Cond 'TC-04 清空删行后宽度回缩 == 1 行宽' ($okBack -and ($wBack -eq $w1)) "lines=$(Get-LineCount $sci) wBack=$wBack w1=$w1"
 
-    # ---- TC-007：双主题行号区配色（textPrimary/gutterBackground 语义 token；需求-行号区底色） ----
+    # ---- TC-007：双主题行号区配色（textSecondary/gutterBackground 语义 token；需求-行号区底色） ----
     $lFore = Get-StyleFore $sci; $lBack = Get-StyleBack $sci
-    Assert-Cond 'TC-07 浅色：行号前景 = textPrimary(#212734)' ($lFore -eq (ToColorRef $LightTextPrimaryArgb)) ("fore=0x{0:X6} expect=0x{1:X6}" -f $lFore, (ToColorRef $LightTextPrimaryArgb))
-    Assert-Cond 'TC-07 浅色：行号边背景 = gutterBackground(#A8B3C4)' ($lBack -eq (ToColorRef $LightGutterBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $lBack, (ToColorRef $LightGutterBgArgb))
+    Assert-Cond 'TC-07 浅色：行号前景 = textSecondary(#5C6678)' ($lFore -eq (ToColorRef $LightTextSecondaryArgb)) ("fore=0x{0:X6} expect=0x{1:X6}" -f $lFore, (ToColorRef $LightTextSecondaryArgb))
+    Assert-Cond 'TC-07 浅色：行号边背景 = gutterBackground(#ECEFF4)' ($lBack -eq (ToColorRef $LightGutterBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $lBack, (ToColorRef $LightGutterBgArgb))
     Assert-Cond 'TC-07 浅色：行号边背景 ≠ 正文底色(#FFFFFF)（行号区与正文区有色差）' ($lBack -ne (ToColorRef $LightContentBgArgb)) ("back=0x{0:X6} content=0x{1:X6}" -f $lBack, (ToColorRef $LightContentBgArgb))
     Send-Command $main1 $CMD_TOGGLE_DARK
     $dFore = Get-StyleFore $sci; $dBack = Get-StyleBack $sci
     $dGapBack = Get-MarginBackN $sci $MarginGutterGap
-    Assert-Cond 'TC-07 深色：行号前景 = textPrimary(#E8EAF0)' ($dFore -eq (ToColorRef $DarkTextPrimaryArgb)) ("fore=0x{0:X6} expect=0x{1:X6}" -f $dFore, (ToColorRef $DarkTextPrimaryArgb))
-    Assert-Cond 'TC-07 深色：行号边背景 = gutterBackground(#4A5364)' ($dBack -eq (ToColorRef $DarkGutterBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $dBack, (ToColorRef $DarkGutterBgArgb))
+    Assert-Cond 'TC-07 深色：行号前景 = textSecondary(#9AA3B5)' ($dFore -eq (ToColorRef $DarkTextSecondaryArgb)) ("fore=0x{0:X6} expect=0x{1:X6}" -f $dFore, (ToColorRef $DarkTextSecondaryArgb))
+    Assert-Cond 'TC-07 深色：行号边背景 = gutterBackground(#2B303A)' ($dBack -eq (ToColorRef $DarkGutterBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $dBack, (ToColorRef $DarkGutterBgArgb))
     Assert-Cond 'TC-07 深色：行号边背景 ≠ 正文底色(#262B34)（行号区与正文区有色差）' ($dBack -ne (ToColorRef $DarkContentBgArgb)) ("back=0x{0:X6} content=0x{1:X6}" -f $dBack, (ToColorRef $DarkContentBgArgb))
-    Assert-Cond 'TC-G04 深色：间隙边底色随主题切换 = gutterBackground(#4A5364)' ($dGapBack -eq (ToColorRef $DarkGutterBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $dGapBack, (ToColorRef $DarkGutterBgArgb))
+    Assert-Cond 'TC-G04 深色：间隙边底色随主题切换 = gutterBackground(#2B303A)' ($dGapBack -eq (ToColorRef $DarkGutterBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $dGapBack, (ToColorRef $DarkGutterBgArgb))
     Assert-Cond 'TC-07 深色行号前景 ≠ 浅色行号前景（两主题 token 可辨识区分）' ($dFore -ne $lFore) ("dark=0x{0:X6} light=0x{1:X6}" -f $dFore, $lFore)
     Send-Command $main1 $CMD_TOGGLE_DARK   # 切回浅色
     $lFore2 = Get-StyleFore $sci; $lBack2 = Get-StyleBack $sci

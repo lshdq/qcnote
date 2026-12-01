@@ -261,13 +261,14 @@ void EditorHost::applyThemeColors(HWND sci) {
          static_cast<LPARAM>(ui::ToColorRef(pal.contentBackground)));
     send(SCI_STYLECLEARALL);
     // 行号区配色：整块（行号边 margin 0 + 间隙边 margin 1）底色 gutterBackground
-    //——与正文区 contentBackground 形成色差；行号数字用 textPrimary（textSecondary
-    // 在该底色上对比度仅 ~2.7:1 / 3.05:1，不易读）。间隙边底色经 SCI_SETMARGINBACKN
-    //（仅 SC_MARGIN_COLOUR 类型可见；lParam 为 COLORREF 同序，与 STYLESETBACK 同
-    // 口径）。字体不单独设置——STYLECLEARALL 已把默认样式（Consolas 11pt）传播
-    // 给 STYLE_LINENUMBER，缩放（SCN_ZOOM）时行号随全体样式一起缩放
+    //——与正文区 contentBackground 形成色差；行号数字用 textSecondary（比正文淡
+    // 一档，原设计；在该淡底色上对比度 ≈ 5.0:1 / 5.2:1）。间隙边底色经
+    // SCI_SETMARGINBACKN（仅 SC_MARGIN_COLOUR 类型可见；lParam 为 COLORREF 同序，
+    // 与 STYLESETBACK 同口径）。字体不单独设置——STYLECLEARALL 已把默认样式
+    //（Consolas 11pt）传播给 STYLE_LINENUMBER，缩放（SCN_ZOOM）时行号随全体
+    // 样式一起缩放
     send(SCI_STYLESETFORE, STYLE_LINENUMBER,
-         static_cast<LPARAM>(ui::ToColorRef(pal.textPrimary)));
+         static_cast<LPARAM>(ui::ToColorRef(pal.textSecondary)));
     send(SCI_STYLESETBACK, STYLE_LINENUMBER,
          static_cast<LPARAM>(ui::ToColorRef(pal.gutterBackground)));
     send(SCI_SETMARGINBACKN, kMarginGutterGap,

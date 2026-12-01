@@ -33,8 +33,8 @@
 // 数字左侧）；正文左内边距经 SCI_SETMARGINLEFT 同为 LineNumberPaddingX；
 // 数字与正文之间为 margin 1 间隙边（宽 GutterRightGapX）。
 // 行号区整块（margin 0 + margin 1）底色为 gutterBackground——与正文区
-// contentBackground 形成色差；行号数字用 textPrimary（textSecondary 在该
-// 底色上对比度不足）。margin 1 显式接管 Scintilla 默认的 16 物理px 符号边
+// contentBackground 形成色差；行号数字用 textSecondary（比正文淡一档）。margin 1
+// 显式接管 Scintilla 默认的 16 物理px 符号边
 //（ViewStyle 构造函数默认；项目无标记/书签功能），改为 SC_MARGIN_COLOUR 纯
 // 色块 + mask 0，底色经 SCI_SETMARGINBACKN 设定。
 // 关闭行号时两边宽度均置 0、左内边距恢复默认 1（行号区完全消失，编辑区占满）。
@@ -64,7 +64,7 @@ constexpr int TabWidth = 4;     // Tab 宽 4 等宽字符（旧 QML tabStopDista
 constexpr int CaretSlopX = 20;  // 光标水平边缘留白（CARET_SLOP 距离，逻辑像素）
 constexpr int LineNumberPaddingX = 4;  // 行号左右边距（左边距加在边宽、右边距经
                                         // SCI_SETMARGINLEFT；逻辑像素，DPI 缩放）
-constexpr int GutterRightGapX = 16;     // 行号与正文之间的间隙边宽（margin 1；与行号边
+constexpr int GutterRightGapX = 8;      // 行号与正文之间的间隙边宽（margin 1；与行号边
                                         // 同为 gutterBackground 底色；逻辑像素，DPI 缩放）
 
 }  // namespace editor_metrics
