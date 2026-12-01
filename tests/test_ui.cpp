@@ -3,6 +3,9 @@
 // 把「静态审查级自查」升级为可回归的代码级验证）。
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cmath>
+
 #include "ui/dialog.h"
 #include "ui/numberingdialog.h"
 #include "ui/searchdialog.h"
@@ -120,6 +123,46 @@ TEST_CASE("SetTheme 切换 CurrentPalette 分发与深色叠加换算", "[ui][th
     SetTheme(false);  // 恢复浅色（避免影响同进程其他用例）
     CHECK_FALSE(IsDarkTheme());
     CHECK(&CurrentPalette() == &LightPalette());
+}
+
+// ---------------------------------------------------------------------------
+// 行号区底色 token（需求-行号区底色 / TC-G07）：整块行号区（行号边 + 间隙边）与
+// 正文区形成色差，且行号数字（textPrimary）在该底色上可读。
+// ---------------------------------------------------------------------------
+
+namespace {
+// WCAG 相对亮度 / 对比度（0xAARRGGBB 不透明色）
+double RelativeLuminance(uint32_t argb) {
+    const auto channel = [argb](int shift) {
+        const double c = static_cast<double>((argb >> shift) & 0xFFu) / 255.0;
+        return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
+}
+double ContrastRatio(uint32_t a, uint32_t b) {
+    const double la = RelativeLuminance(a) + 0.05;
+    const double lb = RelativeLuminance(b) + 0.05;
+    return (std::max)(la, lb) / (std::min)(la, lb);
+}
+}  // namespace
+
+TEST_CASE("gutterBackground 行号区底色：两主题取值、与正文色差、行号字可读", "[ui][theme]") {
+    const ThemePalette& l = LightPalette();
+    const ThemePalette& d = DarkPalette();
+    CHECK(l.gutterBackground == 0xFFA8B3C4u);
+    CHECK(d.gutterBackground == 0xFF4A5364u);
+    // 纯色填充路径（Scintilla STYLESETBACK / SETMARGINBACKN 均 COLORREF，无 alpha 合成）
+    CHECK((l.gutterBackground >> 24) == 0xFFu);
+    CHECK((d.gutterBackground >> 24) == 0xFFu);
+    // 核心：与正文区底色可辨识（浅 #A8B3C4 vs #FFFFFF ≈ 2.1:1；深 #4A5364 vs #262B34 ≈ 1.8:1）
+    CHECK(l.gutterBackground != l.contentBackground);
+    CHECK(d.gutterBackground != d.contentBackground);
+    CHECK(ContrastRatio(l.gutterBackground, l.contentBackground) >= 1.5);
+    CHECK(ContrastRatio(d.gutterBackground, d.contentBackground) >= 1.5);
+    // 行号数字 textPrimary 在行号区底色上可读（浅 ≈ 7.1:1；深 ≈ 6.4:1）。改色理由：
+    // 原 textSecondary 在该底色上仅 ≈ 2.7:1 / 3.05:1，低于可读下限
+    CHECK(ContrastRatio(l.textPrimary, l.gutterBackground) >= 4.5);
+    CHECK(ContrastRatio(d.textPrimary, d.gutterBackground) >= 4.5);
 }
 
 // ---------------------------------------------------------------------------

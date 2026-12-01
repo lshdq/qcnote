@@ -29,6 +29,7 @@ const ThemePalette& LightPalette() {
         0xFFFFFFFFu,  // contentBackground   浅 #ffffff
         0xFFE8EBF1u,  // statusBarBackground 浅 #e8ebf1
         0xFFF2F4F8u,  // activeTab           = toolbarBackground（连通式约束）
+        0xFFA8B3C4u,  // gutterBackground    行号区底色 #a8b3c4（与 windowBorder 同档、独立 token）
         0xFF212734u,  // textPrimary
         0xFF5C6678u,  // textSecondary
         0xFFA3AAB7u,  // textDisabled
@@ -81,6 +82,7 @@ const ThemePalette& DarkPalette() {
         0xFF262B34u,  // contentBackground   深 #262b34
         0xFF1D222Bu,  // statusBarBackground 深 #1d222b（DEC-102：不随标题栏联动）
         0xFF232833u,  // activeTab           = toolbarBackground（连通式约束）
+        0xFF4A5364u,  // gutterBackground    行号区底色 #4a5364（与 windowBorder 同档、独立 token）
         0xFFE8EAF0u,  // textPrimary
         0xFF9AA3B5u,  // textSecondary
         0xFF5D6472u,  // textDisabled

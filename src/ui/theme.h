@@ -29,6 +29,8 @@ struct ThemePalette {
     uint32_t contentBackground;    // 内容区
     uint32_t statusBarBackground;  // 状态栏（不随标题栏加深联动，DEC-102）
     uint32_t activeTab;            // 活动标签（恒等于 toolbarBackground）
+    uint32_t gutterBackground;     // 行号区整块底色（Scintilla 行号边 + 行号/正文间隙边）：
+                                   // 与 contentBackground 形成色差；独立于 border/windowBorder
     // 文本
     uint32_t textPrimary;
     uint32_t textSecondary;

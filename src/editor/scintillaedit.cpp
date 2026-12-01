@@ -146,7 +146,14 @@ void EditorHost::configure(HWND sci, UINT dpi) const {
     send(SCI_SETEOLMODE, SC_EOL_LF);
     // 行号边：margin 0 固定数字类型（1 起编号、与文档行一一对应）；宽度按
     // lineNumbers_ 开关与行数位数自适应（关闭时宽度 0 即完全隐藏）
-    send(SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
+    send(SCI_SETMARGINTYPEN, kMarginLineNumber, SC_MARGIN_NUMBER);
+    // 行号/正文间隙边：显式接管 Scintilla 默认的 margin 1（ViewStyle 构造函数
+    // 默认：Symbol 类型、16 物理 px、mask=~文件夹——项目无标记/书签功能，从未
+    // 显式配置却一直占位）。改为纯色块类型：MarginView::PaintMargin 对 Colour
+    // 类型整列全高以 back 色填充（含末行以下空白区/空文档），mask 0、不敏感；
+    // 宽度随行号开关由 updateLineNumberWidth 管理，底色由 applyThemeColors 设定
+    send(SCI_SETMARGINTYPEN, kMarginGutterGap, SC_MARGIN_COLOUR);
+    send(SCI_SETMARGINMASKN, kMarginGutterGap, 0);
     updateLineNumberWidth(sci);
     // 长行横向滚动：滚动宽跟踪（NoWrap 长行常驻横向滚动条的前提）
     send(SCI_SETSCROLLWIDTHTRACKING, TRUE);
@@ -196,15 +203,16 @@ void EditorHost::configure(HWND sci, UINT dpi) const {
     send(SCI_SETUNDOSELECTIONHISTORY, 1 /* UndoSelectionHistoryOption::Enabled */);
 }
 
-// 行号边宽度自适应 + 左右对称边距：开启态取行数位数的等位 '9' 串经
-// SCI_TEXTWIDTH 按 STYLE_LINENUMBER 字体实测像素宽（最少 3 位预留，免短文档
-// 行号边过窄跳动），再加左边距 P（行号右对齐，多出宽度落在数字左侧）；
-// 右边距经 SCI_SETMARGINLEFT（文本区左内边距）同设 P，使数字与正文留白对称。
-// 关闭态边宽 0（行号边完全消失，编辑区占满）且左内边距恢复 Scintilla 默认 1。
-// P 固定逻辑像素（非字体度量），不随 zoom 缩放；DPI 取本子窗口
-// ui::WindowDpi（GetDpiForWindow 动态解析，PMv2，与 configure 的 CaretSlopX
-// 同机制）。
-// 同值跳过扩展为两项：边宽（SCI_GETMARGINWIDTHN）与左内边距
+// 行号区几何（行号边宽 + 间隙边宽 + 文本区左内边距）：开启态取行数位数的等位
+// '9' 串经 SCI_TEXTWIDTH 按 STYLE_LINENUMBER 字体实测像素宽（最少 3 位预留，
+// 免短文档行号边过窄跳动），再加左边距 P（行号右对齐，多出宽度落在数字
+// 左侧）；间隙边（margin 1）取 GutterRightGapX；文本区左内边距
+//（SCI_SETMARGINLEFT）取 P，为行号色块与正文之间的正文色留白。
+// 关闭态两边宽度均 0（行号区完全消失，编辑区占满）且左内边距恢复 Scintilla
+// 默认 1。P / 间隙均为固定逻辑像素（非字体度量），不随 zoom 缩放；DPI 取本
+// 子窗口 ui::WindowDpi（GetDpiForWindow 动态解析，PMv2，与 configure 的
+// CaretSlopX 同机制）。
+// 同值跳过扩展为三项：行号边宽、间隙边宽（SCI_GETMARGINWIDTHN）与左内边距
 //（SCI_GETMARGINLEFT）均等于目标才跳过——位数不变时常规键入零冗余重设。
 void EditorHost::updateLineNumberWidth(HWND sci) const {
     if (!sci) return;
@@ -212,7 +220,8 @@ void EditorHost::updateLineNumberWidth(HWND sci) const {
         return SendMessageW(sci, msg, w, l);
     };
     const UINT dpi = ui::WindowDpi(sci);
-    LRESULT target = 0;      // 目标边宽
+    LRESULT target = 0;      // 目标行号边宽
+    LRESULT targetGap = 0;   // 目标间隙边宽
     LRESULT targetLeft = 1;  // 目标文本区左内边距（关闭态恢复 Scintilla 默认 1）
     if (lineNumbers_) {
         const int lines = static_cast<int>(send(SCI_GETLINECOUNT, 0, 0));
@@ -225,18 +234,21 @@ void EditorHost::updateLineNumberWidth(HWND sci) const {
             reinterpret_cast<LPARAM>(nines.c_str()));
         const int padding = ui::Scale(editor_metrics::LineNumberPaddingX, dpi);
         if (width > 0) target = width + padding;  // 左边距：数字实测宽 + P
-        targetLeft = padding;                     // 右边距：正文左内边距 = P
+        targetGap = ui::Scale(editor_metrics::GutterRightGapX, dpi);
+        targetLeft = padding;                     // 正文左内边距 = P
     }
-    if (target == send(SCI_GETMARGINWIDTHN, 0, 0) &&
+    if (target == send(SCI_GETMARGINWIDTHN, kMarginLineNumber, 0) &&
+        targetGap == send(SCI_GETMARGINWIDTHN, kMarginGutterGap, 0) &&
         targetLeft == send(SCI_GETMARGINLEFT, 0, 0))
-        return;  // 两项均相同：跳过（零冗余重设）
-    send(SCI_SETMARGINWIDTHN, 0, static_cast<LPARAM>(target));
+        return;  // 三项均相同：跳过（零冗余重设）
+    send(SCI_SETMARGINWIDTHN, kMarginLineNumber, static_cast<LPARAM>(target));
+    send(SCI_SETMARGINWIDTHN, kMarginGutterGap, static_cast<LPARAM>(targetGap));
     send(SCI_SETMARGINLEFT, 0, static_cast<LPARAM>(targetLeft));
 }
 
 // 主题相关配色（浅/深两套取值均来自 CurrentPalette；构造期与 retheme 共用）：
-// 默认样式字色/底色、选区实底、光标色、查找高亮 indicator 8/9。STYLECLEARALL
-// 把默认样式传播到全样式槽；有词法器的实例随后由 applyLexerStyleColors 按
+// 默认样式字色/底色、行号区底色/字色、选区实底、光标色、查找高亮 indicator 8/9。
+// STYLECLEARALL 把默认样式传播到全样式槽；有词法器的实例随后由 applyLexerStyleColors 按
 // 语言样式槽映射表重设着色槽（代码着色 T3），纯文本实例仅默认样式在用。
 void EditorHost::applyThemeColors(HWND sci) {
     auto send = [sci](UINT msg, WPARAM w = 0, LPARAM l = 0) {
@@ -248,13 +260,18 @@ void EditorHost::applyThemeColors(HWND sci) {
     send(SCI_STYLESETBACK, STYLE_DEFAULT,
          static_cast<LPARAM>(ui::ToColorRef(pal.contentBackground)));
     send(SCI_STYLECLEARALL);
-    // 行号边配色：文字比正文淡一档（textSecondary）、底色同内容区；字体不
-    // 单独设置——STYLECLEARALL 已把默认样式（Consolas 11pt）传播给
-    // STYLE_LINENUMBER，缩放（SCN_ZOOM）时行号随全体样式一起缩放
+    // 行号区配色：整块（行号边 margin 0 + 间隙边 margin 1）底色 gutterBackground
+    //——与正文区 contentBackground 形成色差；行号数字用 textPrimary（textSecondary
+    // 在该底色上对比度仅 ~2.7:1 / 3.05:1，不易读）。间隙边底色经 SCI_SETMARGINBACKN
+    //（仅 SC_MARGIN_COLOUR 类型可见；lParam 为 COLORREF 同序，与 STYLESETBACK 同
+    // 口径）。字体不单独设置——STYLECLEARALL 已把默认样式（Consolas 11pt）传播
+    // 给 STYLE_LINENUMBER，缩放（SCN_ZOOM）时行号随全体样式一起缩放
     send(SCI_STYLESETFORE, STYLE_LINENUMBER,
-         static_cast<LPARAM>(ui::ToColorRef(pal.textSecondary)));
+         static_cast<LPARAM>(ui::ToColorRef(pal.textPrimary)));
     send(SCI_STYLESETBACK, STYLE_LINENUMBER,
-         static_cast<LPARAM>(ui::ToColorRef(pal.contentBackground)));
+         static_cast<LPARAM>(ui::ToColorRef(pal.gutterBackground)));
+    send(SCI_SETMARGINBACKN, kMarginGutterGap,
+         static_cast<LPARAM>(ui::ToColorRef(pal.gutterBackground)));
     // 选区（F3）：不透明实底（VS Code 同款 ADD6FF/264F78）。有意不设置
     // SCI_SETSELFORE——选区内文字保持原样式字色（「原字色」语义；未设置
     // SelectionText 元素时 Scintilla 的 SelectionForeground 返回空、绘制用

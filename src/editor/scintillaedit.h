@@ -29,9 +29,15 @@
 //
 // 行号：同款全局开关（默认显示），margin 0 固定 SC_MARGIN_NUMBER 类型，
 // 宽度按行数位数自适应（SCI_TEXTWIDTH 按 STYLE_LINENUMBER 字体实测，
-// 最少 3 位预留）加左右对称边距 LineNumberPaddingX（左边距并入边宽、
-// 右边距经 SCI_SETMARGINLEFT），关闭时宽度置 0、左内边距恢复默认 1
-//（行号边完全消失，编辑区占满）。
+// 最少 3 位预留）加左边距 LineNumberPaddingX（数字右对齐，多出宽度落在
+// 数字左侧）；正文左内边距经 SCI_SETMARGINLEFT 同为 LineNumberPaddingX；
+// 数字与正文之间为 margin 1 间隙边（宽 GutterRightGapX）。
+// 行号区整块（margin 0 + margin 1）底色为 gutterBackground——与正文区
+// contentBackground 形成色差；行号数字用 textPrimary（textSecondary 在该
+// 底色上对比度不足）。margin 1 显式接管 Scintilla 默认的 16 物理px 符号边
+//（ViewStyle 构造函数默认；项目无标记/书签功能），改为 SC_MARGIN_COLOUR 纯
+// 色块 + mask 0，底色经 SCI_SETMARGINBACKN 设定。
+// 关闭行号时两边宽度均置 0、左内边距恢复默认 1（行号区完全消失，编辑区占满）。
 // 宽度重算触发点：行数变化（SCN_MODIFIED linesAdded）/开关切换/缩放/
 // 装载，以及主窗口 WM_DPICHANGED（跨 DPI 屏拖动，见 refreshLineNumberWidths）。
 #pragma once
@@ -58,6 +64,8 @@ constexpr int TabWidth = 4;     // Tab 宽 4 等宽字符（旧 QML tabStopDista
 constexpr int CaretSlopX = 20;  // 光标水平边缘留白（CARET_SLOP 距离，逻辑像素）
 constexpr int LineNumberPaddingX = 4;  // 行号左右边距（左边距加在边宽、右边距经
                                         // SCI_SETMARGINLEFT；逻辑像素，DPI 缩放）
+constexpr int GutterRightGapX = 16;     // 行号与正文之间的间隙边宽（margin 1；与行号边
+                                        // 同为 gutterBackground 底色；逻辑像素，DPI 缩放）
 
 }  // namespace editor_metrics
 
@@ -65,6 +73,11 @@ constexpr int LineNumberPaddingX = 4;  // 行号左右边距（左边距加在�
 // Scintilla IME 内部使用，均避开）——
 constexpr int kIndicatorSearchMatch = 8;    // 全部匹配底色（ROUNDBOX + alpha）
 constexpr int kIndicatorSearchCurrent = 9;  // 当前匹配描边（BOX）
+
+// —— Scintilla margin 槽位分配（每实例固定，见 configure）——
+constexpr int kMarginLineNumber = 0;  // 行号边（SC_MARGIN_NUMBER；宽度随行数位数自适应 + 左边距 P）
+constexpr int kMarginGutterGap = 1;   // 行号/正文间隙边（SC_MARGIN_COLOUR，整列全高以
+                                       // gutterBackground 填充；接管 Scintilla 默认符号边）
 
 // SetWindowSubclass 子类 id（进程内唯一即可）：编辑器子窗口边缘命中透传
 //（F6）。与 multicursorcontroller.cpp 的 kSubclassId（0x51431101 'QC1\1'）
@@ -182,9 +195,10 @@ private:
     const Entry* find(const core::Document* doc) const;
     HWND createEditor();
     void configure(HWND sci, UINT dpi) const;
-    // 行号边宽度自适应：开启态按行数位数实测加宽（最少 3 位）+ 左右边距
-    // LineNumberPaddingX（右边距经 SCI_SETMARGINLEFT）；关闭态边宽 0、左内
-    // 边距恢复默认 1；边宽与左内边距均与当前值相同才跳过（常规键入零冗余重设）
+    // 行号区几何：开启态行号边按行数位数实测加宽（最少 3 位）+ 左边距
+    // LineNumberPaddingX，间隙边取 GutterRightGapX，正文左内边距经
+    // SCI_SETMARGINLEFT 取 LineNumberPaddingX；关闭态两边宽 0、左内边距恢复
+    // 默认 1；三项均与当前值相同才跳过（常规键入零冗余重设）
     void updateLineNumberWidth(HWND sci) const;
     // 主题相关配色（configure 与 retheme 共用；字体/策略等与主题无关的项不重设）
     static void applyThemeColors(HWND sci);

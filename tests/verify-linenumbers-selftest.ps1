@@ -29,11 +29,15 @@ $ProgressPreference = 'SilentlyContinue'
 #   TC-006 前向兼容：真实会话 ini 移除 lineNumbers 键（旧格式）→ 启动
 #     恢复文档且行号默认显示。
 #   TC-007 双主题配色：SCI_STYLEGETFORE/BACK(STYLE_LINENUMBER) ==
-#     ToColorRef(pal.textSecondary / contentBackground)，浅/深两轮。
+#     ToColorRef(pal.textPrimary / gutterBackground)，浅/深两轮，且行号边背景
+#     ≠ 正文底色（需求-行号区底色）。
 #   TC-P01/TC-P02 行号边距（需求-行号边距）：开启态
 #     SCI_GETMARGINLEFT == Scale(LineNumberPaddingX)、边宽 == 数字宽 + P
 #     （等宽字体由 3 位宽 - P 推得一位数字宽自洽验证）；关闭态左内边距
 #     恢复默认 1；999→1000 跨档差值 == 一位数字宽。
+#   TC-G01/G03/G04 行号区底色（需求-行号区底色）：margin 1 间隙边显式接管
+#     （SC_MARGIN_COLOUR、宽 Scale(GutterRightGapX)、mask 0、底色 gutterBackground）；
+#     关闭态归零/开启恢复/关闭态新建继承；主题切换底色跟随并恢复。
 #
 # 菜单行高数学（src/ui/menu.h menu_metrics + main.cpp 场景 C 同款）：
 #   行中心 y = 1 + Σ(前置行高) + 行高/2；item=32 / sep=9 逻辑 px（随 DPI）。
@@ -122,6 +126,8 @@ $CMD_TOGGLE_DARK = 4       # ToggleDarkTheme
 # Scintilla 消息号（vendor/scintilla/include/Scintilla.h；跨进程仅用无指针参数消息）
 $SCI_GETMARGINTYPEN = 2241
 $SCI_GETMARGINWIDTHN = 2243
+$SCI_GETMARGINMASKN = 2245
+$SCI_GETMARGINBACKN = 2251
 $SCI_GETMARGINLEFT  = 2156
 $SCI_GETLINECOUNT   = 2154
 $SCI_STYLEGETFORE   = 2481
@@ -131,15 +137,23 @@ $SCI_SELECTALL      = 2013
 $SCI_CLEAR          = 2180
 $STYLE_LINENUMBER   = 33
 $SC_MARGIN_NUMBER   = 1
+$SC_MARGIN_COLOUR   = 6
 
-# 行号左右边距（src/editor/scintillaedit.h editor_metrics::LineNumberPaddingX，逻辑 px）
+# Scintilla margin 槽位（src/editor/scintillaedit.h kMarginLineNumber / kMarginGutterGap）
+$MarginLineNumber = 0
+$MarginGutterGap  = 1
+
+# 行号左右边距 / 行号-正文间隙边宽（src/editor/scintillaedit.h editor_metrics::，逻辑 px）
 $LineNumberPaddingX = 4
+$GutterRightGapX    = 16
 
-# 主题 token（src/ui/theme.cpp LightPalette/DarkPalette：textSecondary/contentBackground）
-$LightTextSecondaryArgb = 0xFF5C6678
-$LightContentBgArgb     = 0xFFFFFFFF
-$DarkTextSecondaryArgb  = 0xFF9AA3B5
-$DarkContentBgArgb      = 0xFF262B34
+# 主题 token（src/ui/theme.cpp LightPalette/DarkPalette：textPrimary/gutterBackground/contentBackground）
+$LightTextPrimaryArgb = 0xFF212734
+$LightGutterBgArgb     = 0xFFA8B3C4
+$LightContentBgArgb    = 0xFFFFFFFF
+$DarkTextPrimaryArgb  = 0xFFE8EAF0
+$DarkGutterBgArgb      = 0xFF4A5364
+$DarkContentBgArgb     = 0xFF262B34
 
 # 菜单/标题栏度量（src/ui/menu.h menu_metrics、src/ui/theme.h metrics；逻辑 px）
 $MenuItemHeight  = 32
@@ -249,6 +263,20 @@ function Get-MarginWidth([IntPtr]$sci) {
 }
 function Get-MarginLeft([IntPtr]$sci) {
     [int][QcLineNumE2e]::Send($sci, $SCI_GETMARGINLEFT, [IntPtr]::Zero, [IntPtr]::Zero)
+}
+# 按槽位采样（需求-行号区底色：间隙边 margin 1 的类型/宽度/mask/底色）
+function Get-MarginTypeN([IntPtr]$sci, [int]$margin) {
+    [int][QcLineNumE2e]::Send($sci, $SCI_GETMARGINTYPEN, [IntPtr]$margin, [IntPtr]::Zero)
+}
+function Get-MarginWidthN([IntPtr]$sci, [int]$margin) {
+    [int][QcLineNumE2e]::Send($sci, $SCI_GETMARGINWIDTHN, [IntPtr]$margin, [IntPtr]::Zero)
+}
+function Get-MarginMaskN([IntPtr]$sci, [int]$margin) {
+    [int][QcLineNumE2e]::Send($sci, $SCI_GETMARGINMASKN, [IntPtr]$margin, [IntPtr]::Zero)
+}
+function Get-MarginBackN([IntPtr]$sci, [int]$margin) {
+    # 返回 OpaqueRGB = COLORREF 同序（与 STYLEGETBACK 同口径，可与 ToColorRef 直接比较）
+    [int][QcLineNumE2e]::Send($sci, $SCI_GETMARGINBACKN, [IntPtr]$margin, [IntPtr]::Zero)
 }
 function Get-LineCount([IntPtr]$sci) {
     [int][QcLineNumE2e]::Send($sci, $SCI_GETLINECOUNT, [IntPtr]::Zero, [IntPtr]::Zero)
@@ -387,6 +415,18 @@ try {
     $digitRem = ($w1 - $padPx) % 3
     Assert-Cond 'TC-P01 开启态：边宽 - P == 3 × 一位数字宽（左边距并入边宽）' ($digitW -gt 0 -and $digitRem -eq 0) "w=$w1 P=$padPx digit=$digitW rem=$digitRem"
 
+    # ---- TC-G01：行号/正文间隙边（margin 1）显式接管（需求-行号区底色） ----
+    $gapType = Get-MarginTypeN $sci $MarginGutterGap
+    $gapW = Get-MarginWidthN $sci $MarginGutterGap
+    $gapMask = Get-MarginMaskN $sci $MarginGutterGap
+    $gapBack = Get-MarginBackN $sci $MarginGutterGap
+    $gapPx = ScaleLogical $GutterRightGapX $sciDpi
+    Assert-Cond 'TC-G01 间隙边类型 = SC_MARGIN_COLOUR(6)' ($gapType -eq $SC_MARGIN_COLOUR) "type=$gapType"
+    Assert-Cond 'TC-G01 间隙边宽度 == Scale(GutterRightGapX, dpi)' ($gapW -eq $gapPx) "width=$gapW expect=$gapPx"
+    Assert-Cond 'TC-G01 间隙边 mask == 0（不承接任何标记）' ($gapMask -eq 0) ("mask=0x{0:X8}" -f $gapMask)
+    Assert-Cond 'TC-G01 浅色：间隙边底色 = gutterBackground(#A8B3C4)' ($gapBack -eq (ToColorRef $LightGutterBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $gapBack, (ToColorRef $LightGutterBgArgb))
+    Assert-Cond 'TC-G01 行号边与间隙边宽度均 > 0（行号区整块可见）' (($gapW -gt 0) -and ($w1 -gt 0)) "margin0=$w1 margin1=$gapW"
+
     # ---- TC-004：宽度自适应（3 位最小 / 999→1000 加宽 / 清空回缩） ----
     # 999 行仍 3 位：宽度应与 1 行时相同（最少按 3 位数预留）
     for ($i = 0; $i -lt 998; ++$i) {
@@ -410,16 +450,23 @@ try {
     $wBack = Get-MarginWidth $sci
     Assert-Cond 'TC-04 清空删行后宽度回缩 == 1 行宽' ($okBack -and ($wBack -eq $w1)) "lines=$(Get-LineCount $sci) wBack=$wBack w1=$w1"
 
-    # ---- TC-007：双主题行号配色（textSecondary/contentBackground 语义 token） ----
+    # ---- TC-007：双主题行号区配色（textPrimary/gutterBackground 语义 token；需求-行号区底色） ----
     $lFore = Get-StyleFore $sci; $lBack = Get-StyleBack $sci
-    Assert-Cond 'TC-07 浅色：行号前景 = textSecondary(#5C6678)' ($lFore -eq (ToColorRef $LightTextSecondaryArgb)) ("fore=0x{0:X6} expect=0x{1:X6}" -f $lFore, (ToColorRef $LightTextSecondaryArgb))
-    Assert-Cond 'TC-07 浅色：行号背景 = contentBackground(#FFFFFF)' ($lBack -eq (ToColorRef $LightContentBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $lBack, (ToColorRef $LightContentBgArgb))
+    Assert-Cond 'TC-07 浅色：行号前景 = textPrimary(#212734)' ($lFore -eq (ToColorRef $LightTextPrimaryArgb)) ("fore=0x{0:X6} expect=0x{1:X6}" -f $lFore, (ToColorRef $LightTextPrimaryArgb))
+    Assert-Cond 'TC-07 浅色：行号边背景 = gutterBackground(#A8B3C4)' ($lBack -eq (ToColorRef $LightGutterBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $lBack, (ToColorRef $LightGutterBgArgb))
+    Assert-Cond 'TC-07 浅色：行号边背景 ≠ 正文底色(#FFFFFF)（行号区与正文区有色差）' ($lBack -ne (ToColorRef $LightContentBgArgb)) ("back=0x{0:X6} content=0x{1:X6}" -f $lBack, (ToColorRef $LightContentBgArgb))
     Send-Command $main1 $CMD_TOGGLE_DARK
     $dFore = Get-StyleFore $sci; $dBack = Get-StyleBack $sci
-    Assert-Cond 'TC-07 深色：行号前景 = textSecondary(#9AA3B5)' ($dFore -eq (ToColorRef $DarkTextSecondaryArgb)) ("fore=0x{0:X6} expect=0x{1:X6}" -f $dFore, (ToColorRef $DarkTextSecondaryArgb))
-    Assert-Cond 'TC-07 深色：行号背景 = contentBackground(#262B34)' ($dBack -eq (ToColorRef $DarkContentBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $dBack, (ToColorRef $DarkContentBgArgb))
-    Assert-Cond 'TC-07 深色行号前景 ≠ 正文色（与浅色 token 可辨识区分）' ($dFore -ne $lFore) ("dark=0x{0:X6} light=0x{1:X6}" -f $dFore, $lFore)
+    $dGapBack = Get-MarginBackN $sci $MarginGutterGap
+    Assert-Cond 'TC-07 深色：行号前景 = textPrimary(#E8EAF0)' ($dFore -eq (ToColorRef $DarkTextPrimaryArgb)) ("fore=0x{0:X6} expect=0x{1:X6}" -f $dFore, (ToColorRef $DarkTextPrimaryArgb))
+    Assert-Cond 'TC-07 深色：行号边背景 = gutterBackground(#4A5364)' ($dBack -eq (ToColorRef $DarkGutterBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $dBack, (ToColorRef $DarkGutterBgArgb))
+    Assert-Cond 'TC-07 深色：行号边背景 ≠ 正文底色(#262B34)（行号区与正文区有色差）' ($dBack -ne (ToColorRef $DarkContentBgArgb)) ("back=0x{0:X6} content=0x{1:X6}" -f $dBack, (ToColorRef $DarkContentBgArgb))
+    Assert-Cond 'TC-G04 深色：间隙边底色随主题切换 = gutterBackground(#4A5364)' ($dGapBack -eq (ToColorRef $DarkGutterBgArgb)) ("back=0x{0:X6} expect=0x{1:X6}" -f $dGapBack, (ToColorRef $DarkGutterBgArgb))
+    Assert-Cond 'TC-07 深色行号前景 ≠ 浅色行号前景（两主题 token 可辨识区分）' ($dFore -ne $lFore) ("dark=0x{0:X6} light=0x{1:X6}" -f $dFore, $lFore)
     Send-Command $main1 $CMD_TOGGLE_DARK   # 切回浅色
+    $lFore2 = Get-StyleFore $sci; $lBack2 = Get-StyleBack $sci
+    $lGapBack2 = Get-MarginBackN $sci $MarginGutterGap
+    Assert-Cond 'TC-G04 切回浅色：行号前景/背景/间隙边底色均恢复浅色 token' (($lFore2 -eq $lFore) -and ($lBack2 -eq $lBack) -and ($lGapBack2 -eq (ToColorRef $LightGutterBgArgb))) ("fore=0x{0:X6} back=0x{1:X6} gap=0x{2:X6}" -f $lFore2, $lBack2, $lGapBack2)
 
     # ---- TC-002：视图菜单开关切换（真实菜单路径 RouteCommand） ----
     $menuOk1 = Invoke-ToggleLineNumbers $app1 $main1 $dpi
@@ -428,11 +475,16 @@ try {
     # ---- TC-P02：关闭态恢复默认左内边距（需求-行号边距） ----
     $mlOff = Get-MarginLeft $sci
     Assert-Cond 'TC-P02 关闭态：SCI_GETMARGINLEFT == 1（Scintilla 默认，无残留空隙）' ($menuOk1 -and ($mlOff -eq 1)) "marginLeft=$mlOff"
+    # ---- TC-G03：关闭态间隙边同步归零（行号区整块消失，不残留 Scintilla 默认 16px 隐形边） ----
+    $gapOff = Get-MarginWidthN $sci $MarginGutterGap
+    Assert-Cond 'TC-G03 关闭态：间隙边宽度 == 0（行号区整块消失）' ($menuOk1 -and ($gapOff -eq 0)) "gapWidth=$gapOff"
     $menuOk2 = Invoke-ToggleLineNumbers $app1 $main1 $dpi
     $wOn = Get-MarginWidth $sci
     Assert-Cond 'TC-02 重新勾选 → 行号恢复显示（宽度 > 0 且与关前一致）' ($menuOk2 -and ($wOn -eq $w1)) "menuPath=$menuOk2 width=$wOn expect=$w1"
     $mlOn = Get-MarginLeft $sci
     Assert-Cond 'TC-P02 重新开启：SCI_GETMARGINLEFT 恢复 == Scale(P, dpi)' ($menuOk2 -and ($mlOn -eq $padPx)) "marginLeft=$mlOn expect=$padPx"
+    $gapOn = Get-MarginWidthN $sci $MarginGutterGap
+    Assert-Cond 'TC-G03 重新开启：间隙边恢复 == Scale(GutterRightGapX, dpi)' ($menuOk2 -and ($gapOn -eq $gapPx)) "gapWidth=$gapOn expect=$gapPx"
 
     # ---- TC-003：全局生效（所有已打开文档）+ 新文档继承 ----
     Send-Command $main1 $CMD_NEW
@@ -447,9 +499,13 @@ try {
     $newSciOff = $editors4[-1]
     $wNewOff = Get-MarginWidth $newSciOff
     Assert-Cond 'TC-03 关闭态新建文档继承：新编辑器宽度 = 0' ($wNewOff -eq 0) "width=$wNewOff"
+    $gapNewOff = Get-MarginWidthN $newSciOff $MarginGutterGap
+    Assert-Cond 'TC-G03 关闭态新建文档继承：新编辑器间隙边宽度 = 0' ($gapNewOff -eq 0) "gapWidth=$gapNewOff"
     $menuOk4 = Invoke-ToggleLineNumbers $app1 $main1 $dpi   # 开启
     $widthsOn = @(); foreach ($e in $editors4) { $widthsOn += Get-MarginWidth $e }
     Assert-Cond 'TC-03 开启：所有文档（含关闭态新建的）行号恢复显示' ($menuOk4 -and (($widthsOn | Where-Object { $_ -le 0 }).Count -eq 0)) "widths=[$($widthsOn -join ',')]"
+    $gapsOn = @(); foreach ($e in $editors4) { $gapsOn += Get-MarginWidthN $e $MarginGutterGap }
+    Assert-Cond 'TC-G03 开启：所有文档（含关闭态新建的）间隙边恢复 == Scale(GutterRightGapX, dpi)' ($menuOk4 -and (($gapsOn | Where-Object { $_ -ne $gapPx }).Count -eq 0)) "gaps=[$($gapsOn -join ',')] expect=$gapPx"
 
     # 会话恢复要有实际对象：向活动文档注入内容（WM_CHAR 真实键入路径，Document
     # 层同步）——空且未修改的未命名文档不落盘（重启恢复语义），Phase B/C 依赖 ≥1 文档
