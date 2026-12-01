@@ -610,7 +610,10 @@ TEST_CASE("TabStrip 拖拽：纯点击（未超阈值）不触发重排", "[tabs
     TabStripGeometry g = tabs.geometry();
     REQUIRE(g.tabs.size() == 2);
     const int w = g.tabs[0].bounds.right - g.tabs[0].bounds.left;
-    const POINT press{g.tabs[1].bounds.left + w / 2,
+    // 滚动按钮显示后视图右缘 = full.right − 2×按钮宽（无窗口窄条为 0）：tab1 中心
+    // 落在 ‹ 按钮矩形下（该部分被视图裁剪不可见，按钮命中优先）——按下点取 tab1
+    // 可见部分（left+10），纯点击语义不变
+    const POINT press{g.tabs[1].bounds.left + 10,
                       (g.tabs[0].bounds.top + g.tabs[0].bounds.bottom) / 2};
     tabs.onLButtonDown(press);
     CHECK(tabs.activeIndex() == 1);  // 激活仍在 down 完成
@@ -700,19 +703,23 @@ TEST_CASE("TabStrip 拖拽：Esc 取消（数据恒不变）且不回调", "[tab
     const auto midOf = [&g](int i) {
         return (g.tabs[i].bounds.left + g.tabs[i].bounds.right) / 2;
     };
-    // 拖末位 C 向左（等宽夹具；各步坐标均在钳制区间内且避开左右边缘带，
-    // 不触自动滚动）
+    // 拖末位 C 向左（等宽夹具）。滚动按钮显示后视图右缘 = full.right − 2×按钮宽
+    // （无窗口窄条为 0）：回 0 后 pos1 中点越出钳制上限、且末位 C 被推到 maxScroll
+    // 才完整可见——故激活后只回退两格（WheelStep×2），让 pos0/pos1 中点落入可视
+    // 钳制区间再跨线；越阈值首move取 pos1 中点右侧、右边缘带（[view.right−zone,
+    // view.right)）之外
     tabs.onLButtonDown(press);
     CHECK(tabs.activeIndex() == 2);
-    // down 即激活触发 scrollIntoView(2)：滚动被推至 maxScroll——先用滚轮回 0，
-    // 再重查几何作为后续判定基准（midOf 按引用捕获自动生效）
-    for (int i = 0; i < 10; ++i) {
-        tabs.onMouseWheel(true, -WHEEL_DELTA);
-    }
+    // down 即激活触发 scrollIntoView(2)：滚动被推至 maxScroll——回退两格后重查
+    // 几何作为后续判定基准（midOf 按引用捕获自动生效）
+    const int step = Scale(tab_metrics::WheelStep, WindowDpi(nullptr));
+    tabs.onMouseWheel(true, -WHEEL_DELTA);
+    tabs.onMouseWheel(true, -WHEEL_DELTA);
     g = tabs.geometry();
     REQUIRE(g.tabs.size() == 3);
-    REQUIRE(tabs.scrollOffset() == 0);
-    tabs.onMouseMove({midOf(1) + w / 8, press.y});  // 越阈值进入拖拽，未过 pos1 中点
+    REQUIRE(tabs.scrollOffset() == g.maxScroll - 2 * step);
+    REQUIRE(tabs.scrollOffset() > 0);
+    tabs.onMouseMove({midOf(1) + 4, press.y});  // 越阈值进入拖拽，未过 pos1 中点
     REQUIRE(tabs.dragging());
     CHECK(tabs.dragInsertIndex() == 2);             // 进入态：同槽位
     CHECK(tabs.item(0).displayName == L"A.txt");
@@ -723,7 +730,10 @@ TEST_CASE("TabStrip 拖拽：Esc 取消（数据恒不变）且不回调", "[tab
     CHECK(tabs.item(1).displayName == L"B.txt");
     CHECK(tabs.item(2).displayName == L"C.txt");
     CHECK(tabs.activeIndex() == 2);  // active 不漂移（视觉偏移式的顺带收益）
-    // 越过 pos0 中点 → 插入槽位 0（视觉序 [·C,A,B]）
+    // 越过 pos0 中点 → 插入槽位 0（视觉序 [·C,A,B]）。该坐标越出视图钳制下限被
+    // 夹到 view.left，恰落入左边缘带触发一次回滚步进——bounds 平移后 pos0 中点
+    // 落回可视区间，光标（已夹到 view.left）越过它 → 插入槽位 0（视图收窄后
+    // 跨线窗口不足以同时容纳两个中点，末步借边缘带回滚完成第二次跨线）
     tabs.onMouseMove({midOf(0) - w / 8, press.y});
     CHECK(tabs.dragInsertIndex() == 0);
     CHECK(tabs.activeIndex() == 2);
@@ -915,7 +925,10 @@ TEST_CASE("TabStrip 拖拽：陈旧按下不影响键盘导航与再次按下", 
     TabStripGeometry g = tabs.geometry();
     REQUIRE(g.tabs.size() == 3);
     const int w = g.tabs[1].bounds.right - g.tabs[1].bounds.left;
-    const POINT press{g.tabs[1].bounds.left + w / 2,
+    // 滚动按钮显示后视图右缘 = full.right − 2×按钮宽（无窗口窄条为 0）：tab1 中心
+    // 落在 ‹ 按钮矩形下（该部分被视图裁剪不可见，按钮命中优先）——按下点取 tab1
+    // 可见部分（left+10），「激活后留陈旧按下记录」语义不变
+    const POINT press{g.tabs[1].bounds.left + 10,
                       (g.tabs[0].bounds.top + g.tabs[0].bounds.bottom) / 2};
     // 只 down 无 up（既有 selftest 场景 2 的序列）：激活 B，留下陈旧按下记录
     tabs.onLButtonDown(press);
@@ -944,4 +957,422 @@ TEST_CASE("TabStrip 拖拽：陈旧按下不影响键盘导航与再次按下", 
     CHECK(cbCount == 0);
     CHECK(tabs.dragInsertIndex() == -1);
     CHECK(tabs.item(2).displayName == L"C.txt");
+}
+
+// ---------------------------------------------------------------------------
+// 滚动按钮（需求「Tab条滚动按钮」，TC-001..014）。沿用无窗口夹具模式：未 attach
+// 的 TabStrip 其 tabArea 为窄条（96 DPI 下 {−140,0,48,40}，宽 188），≥2 个最小宽
+// Tab 即恒满足显隐纯函数（n·minW + gaps > 完整区宽）→ 按钮显示、Tab 视图右缘
+// 左移 2×按钮宽、内容恒溢出。坐标一律从 geometry()/areaRect() 查询推导（DPI
+// 无关）；SetCapture/SetTimer 在无窗口夹具为 no-op，连发经 onTimer(id 9) 合成
+// 节拍直驱（按下态为门，armed 标志仅约束真实计时器）。200% DPI 无法在夹具中
+// 强制（夹具取系统 DPI）：几何随 DPI 由 Scale 推导断言覆盖，纯函数换算在
+// TC-014 以 192 DPI 显式复核。
+// ---------------------------------------------------------------------------
+
+namespace {
+// 溢出夹具：3 Tab 在无窗口窄条恒饱和（3×100+2×2=304 > 188）→ 滚动按钮显示
+void FillScrollFixture(TabStrip& tabs) {
+    tabs.addTab({L"A.txt", false});
+    tabs.addTab({L"B.txt", false});
+    tabs.addTab({L"C.txt", false});
+}
+POINT ScrollCenter(const RECT& r) {
+    return {(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+}
+}  // namespace
+
+// TC-001：显隐判定纯函数（96 DPI 基准 + 与自然宽取值无关 + 边界/防御）
+TEST_CASE("Tab 滚动按钮显隐：饱和判定纯函数（TC-001）", "[tabs]") {
+    const std::vector<int> w3(3, 50);  // 自然宽取值不参与判定（口径 = 压到最小宽）
+    // 3 Tab 需 3×100 + 2×2 = 304：303 溢出 / 304 恰好放下（false）/ 更窄溢出
+    CHECK(TabScrollButtonsNeeded(w3, 303, 96));
+    CHECK_FALSE(TabScrollButtonsNeeded(w3, 304, 96));
+    CHECK_FALSE(TabScrollButtonsNeeded(w3, 305, 96));
+    CHECK(TabScrollButtonsNeeded(w3, 100, 96));
+    CHECK_FALSE(TabScrollButtonsNeeded({}, 8000, 96));  // 空表恒 false
+    // 单 Tab：100 恰好放下 / 99 放不下
+    CHECK_FALSE(TabScrollButtonsNeeded({120}, 100, 96));
+    CHECK(TabScrollButtonsNeeded({120}, 99, 96));
+    // 与自然宽取值无关：极大/极小自然宽同一判定
+    CHECK(TabScrollButtonsNeeded(std::vector<int>(3, 5000), 303, 96));
+    CHECK_FALSE(TabScrollButtonsNeeded(std::vector<int>(3, 1), 304, 96));
+    // 零宽/负宽区域防御
+    CHECK(TabScrollButtonsNeeded(w3, 0, 96));
+    CHECK(TabScrollButtonsNeeded(w3, -5, 96));
+}
+
+// TC-002：按钮几何（并排贴完整区右缘、高 = 标题栏整行、视图右缘收缩两按钮宽）
+TEST_CASE("Tab 滚动按钮几何：并排右缘 + 视图收缩 + 初始三态（TC-002）", "[tabs]") {
+    TabStrip tabs;
+    FillScrollFixture(tabs);
+    const UINT dpi = WindowDpi(nullptr);
+    const int btnW = Scale(tab_metrics::ScrollButtonWidth, dpi);
+    const RECT full = tabs.areaRect();
+    const TabStripGeometry g = tabs.geometry();
+    REQUIRE(g.tabs.size() == 3);
+    CHECK(!IsRectEmpty(&g.scrollLeftBtn));
+    CHECK(!IsRectEmpty(&g.scrollRightBtn));
+    CHECK(g.scrollLeftBtn.right - g.scrollLeftBtn.left == btnW);   // 宽 = Scale(24)
+    CHECK(g.scrollRightBtn.right - g.scrollRightBtn.left == btnW);
+    CHECK(g.scrollLeftBtn.right == g.scrollRightBtn.left);         // 并排无缝
+    CHECK(g.scrollRightBtn.right == full.right);                   // 贴完整区右缘
+    CHECK(g.scrollLeftBtn.top == full.top);
+    CHECK(g.scrollLeftBtn.bottom == full.bottom);                  // 高 = 标题栏整行高
+    CHECK(g.area.right == full.right - 2 * btnW);                  // 视图右缘左移 2×按钮宽
+    CHECK(g.area.left == full.left);
+    CHECK(g.area.top == full.top);
+    CHECK(g.area.bottom == full.bottom);
+    CHECK(g.overflow);
+    CHECK(g.maxScroll > 0);
+    CHECK_FALSE(g.scrollLeftEnabled);  // 初始 offset=0：‹ 禁 / › 启
+    CHECK(g.scrollRightEnabled);
+    CHECK_FALSE(tabs.scrollButtonPressed());
+    CHECK(tabs.hoveredScrollButton() == TabScrollButton::None);
+}
+
+// TC-003：未溢出几何零变化（按钮空矩形、视图 == 完整区、不命中）
+TEST_CASE("Tab 滚动按钮：未溢出几何零变化（TC-003）", "[tabs]") {
+    TabStrip tabs;
+    tabs.addTab({L"solo.txt", false});  // 无窗口窄条宽 ~188：单 Tab 最小宽放得下
+    const RECT full = tabs.areaRect();
+    const TabStripGeometry g = tabs.geometry();
+    REQUIRE(g.tabs.size() == 1);
+    CHECK(IsRectEmpty(&g.scrollLeftBtn));   // 两按钮均为空矩形（不显示）
+    CHECK(IsRectEmpty(&g.scrollRightBtn));
+    CHECK_FALSE(g.scrollLeftEnabled);
+    CHECK_FALSE(g.scrollRightEnabled);
+    CHECK(RectEq(g.area, full.left, full.top, full.right, full.bottom));  // 视图 == 完整区
+    CHECK_FALSE(g.overflow);
+    CHECK(g.maxScroll == 0);
+    CHECK(tabs.hitScrollButton(ScrollCenter(full)) == TabScrollButton::None);
+}
+
+// TC-004：显隐稳定性（remove 至不饱和 → 按钮消失 + offset 钳 0；再 add 回饱和 → 出现）
+TEST_CASE("Tab 滚动按钮：显隐稳定性与 offset 钳制（TC-004）", "[tabs]") {
+    TabStrip tabs;
+    FillScrollFixture(tabs);
+    const TabStripGeometry gStart = tabs.geometry();
+    REQUIRE(!IsRectEmpty(&gStart.scrollRightBtn));
+    tabs.onMouseWheel(true, WHEEL_DELTA);
+    REQUIRE(tabs.scrollOffset() > 0);
+    tabs.removeRange(1, 3);  // → 1 Tab：不饱和
+    {
+        const TabStripGeometry g = tabs.geometry();
+        CHECK(IsRectEmpty(&g.scrollLeftBtn));
+        CHECK(IsRectEmpty(&g.scrollRightBtn));
+        CHECK_FALSE(g.overflow);
+        CHECK(tabs.scrollOffset() == 0);  // 滚动偏移钳制到 0
+    }
+    tabs.addTab({L"B.txt", false});
+    tabs.addTab({L"C.txt", false});  // 回到饱和
+    {
+        const TabStripGeometry g = tabs.geometry();
+        CHECK(!IsRectEmpty(&g.scrollLeftBtn));
+        CHECK(!IsRectEmpty(&g.scrollRightBtn));
+        CHECK(g.overflow);
+        CHECK(tabs.scrollOffset() == 0);
+        CHECK_FALSE(g.scrollLeftEnabled);
+        CHECK(g.scrollRightEnabled);
+    }
+}
+
+// TC-005：可用态三态（offset=0 / maxScroll / 中间值）
+TEST_CASE("Tab 滚动按钮：可用态三态（TC-005）", "[tabs]") {
+    TabStrip tabs;
+    FillScrollFixture(tabs);
+    // ① offset=0：‹ 禁 / › 启
+    const TabStripGeometry g0 = tabs.geometry();
+    CHECK_FALSE(g0.scrollLeftEnabled);
+    CHECK(g0.scrollRightEnabled);
+    // ② maxScroll：‹ 启 / › 禁
+    for (int i = 0; i < 200; ++i) {
+        tabs.onMouseWheel(true, WHEEL_DELTA);
+    }
+    {
+        const TabStripGeometry gm = tabs.geometry();
+        REQUIRE(tabs.scrollOffset() == gm.maxScroll);
+        CHECK(gm.scrollLeftEnabled);
+        CHECK_FALSE(gm.scrollRightEnabled);
+    }
+    // ③ 中间值（回退一格）：双启
+    tabs.onMouseWheel(true, -WHEEL_DELTA);
+    {
+        const TabStripGeometry gmid = tabs.geometry();
+        REQUIRE(tabs.scrollOffset() > 0);
+        REQUIRE(tabs.scrollOffset() < gmid.maxScroll);
+        CHECK(gmid.scrollLeftEnabled);
+        CHECK(gmid.scrollRightEnabled);
+    }
+}
+
+// TC-006：命中（左/右/视图外/tabArea 外/不显示 None；按钮区无 Tab 本体、属交互区）
+TEST_CASE("Tab 滚动按钮：命中矩阵（TC-006）", "[tabs]") {
+    TabStrip tabs;
+    FillScrollFixture(tabs);
+    for (int i = 0; i < 200; ++i) {
+        tabs.onMouseWheel(true, WHEEL_DELTA);  // 滚满：Tab bounds 不再延伸进按钮矩形
+    }
+    const TabStripGeometry g = tabs.geometry();
+    REQUIRE(tabs.scrollOffset() == g.maxScroll);
+    CHECK(tabs.hitScrollButton(ScrollCenter(g.scrollLeftBtn)) == TabScrollButton::Left);
+    CHECK(tabs.hitScrollButton(ScrollCenter(g.scrollRightBtn)) == TabScrollButton::Right);
+    CHECK(tabs.hitScrollButton({g.area.left - 50, g.area.top + 2}) ==
+          TabScrollButton::None);  // tabArea 左侧外
+    CHECK(tabs.hitScrollButton({static_cast<LONG>(g.scrollRightBtn.right) + 10,
+                                g.area.top + 2}) == TabScrollButton::None);  // 完整区右缘外
+    CHECK(tabs.hitTab(ScrollCenter(g.scrollLeftBtn)) == -1);   // 按钮区无 Tab 本体
+    CHECK(tabs.hitTab(ScrollCenter(g.scrollRightBtn)) == -1);
+    CHECK(tabs.hitInteractive(ScrollCenter(g.scrollRightBtn)));  // 溢出：整区交互（HTCLIENT）
+    CHECK(tabs.hitInteractive(ScrollCenter(g.scrollLeftBtn)));
+    // 不显示（未溢出）：任意点 None
+    TabStrip solo;
+    solo.addTab({L"solo.txt", false});
+    CHECK(solo.hitScrollButton(ScrollCenter(solo.areaRect())) == TabScrollButton::None);
+}
+
+// TC-007：单击 › 步进一格 + ‹ 变为启用 + 松手收口
+TEST_CASE("TabStrip 滚动按钮：单击 › 步进（TC-007）", "[tabs]") {
+    TabStrip tabs;
+    FillScrollFixture(tabs);
+    const int step = Scale(tab_metrics::WheelStep, WindowDpi(nullptr));
+    const TabStripGeometry g = tabs.geometry();
+    REQUIRE(g.scrollRightEnabled);
+    tabs.onLButtonDown(ScrollCenter(g.scrollRightBtn));
+    CHECK(tabs.scrollOffset() == std::min(step, g.maxScroll));  // 立即步进一格（clamp）
+    CHECK(tabs.scrollButtonPressed());
+    CHECK(tabs.geometry().scrollLeftEnabled);  // ‹ 变为启用
+    tabs.onLButtonUp(ScrollCenter(g.scrollRightBtn));
+    CHECK_FALSE(tabs.scrollButtonPressed());
+    CHECK(tabs.scrollOffset() == std::min(step, g.maxScroll));  // 松手不回弹
+}
+
+// TC-008：按住 › 合成节拍连发（每 tick 单调递增）→ maxScroll 钳制 → 后续 tick 不动
+TEST_CASE("TabStrip 滚动按钮：› 连发到边界钳制（TC-008）", "[tabs]") {
+    TabStrip tabs;
+    FillScrollFixture(tabs);
+    const int step = Scale(tab_metrics::WheelStep, WindowDpi(nullptr));
+    tabs.onLButtonDown(ScrollCenter(tabs.geometry().scrollRightBtn));
+    REQUIRE(tabs.scrollButtonPressed());
+    const int maxScroll = tabs.geometry().maxScroll;
+    REQUIRE(maxScroll > 0);
+    int ticks = 0;
+    while (tabs.scrollOffset() < maxScroll && ticks < 300) {
+        const int prev = tabs.scrollOffset();
+        tabs.onTimer(kScrollRepeatTimerId);
+        const int cur = tabs.scrollOffset();
+        CHECK(cur > prev);            // 每 tick 递增
+        CHECK(cur - prev <= step);    // 步长 ≤ Scale(60)（末级钳制可小于步长）
+        CHECK(cur <= maxScroll);      // 不越界
+        ++ticks;
+    }
+    REQUIRE(tabs.scrollOffset() == maxScroll);
+    CHECK(ticks < 300);  // 有限帧收敛
+    // 到边界停表语义（保持按下态）：后续 tick 不再变化
+    for (int i = 0; i < 5; ++i) {
+        tabs.onTimer(kScrollRepeatTimerId);
+        CHECK(tabs.scrollOffset() == maxScroll);
+    }
+    CHECK(tabs.scrollButtonPressed());
+    // 其他 id 无副作用（tooltip id 2 / 让位动画 id 6 / 未占用 id）
+    tabs.onTimer(2);
+    tabs.onTimer(kDragAnimTimerId);
+    tabs.onTimer(99);
+    CHECK(tabs.scrollOffset() == maxScroll);
+    // 松手收口
+    tabs.onLButtonUp({-9999, -9999});
+    CHECK_FALSE(tabs.scrollButtonPressed());
+    CHECK(tabs.scrollOffset() == maxScroll);
+}
+
+// TC-009：offset=maxScroll 时按住 ‹ 回滚递减至 0 钳制
+TEST_CASE("TabStrip 滚动按钮：‹ 回滚到 0 钳制（TC-009）", "[tabs]") {
+    TabStrip tabs;
+    FillScrollFixture(tabs);
+    const int step = Scale(tab_metrics::WheelStep, WindowDpi(nullptr));
+    for (int i = 0; i < 200; ++i) {
+        tabs.onMouseWheel(true, WHEEL_DELTA);
+    }
+    const int maxScroll = tabs.geometry().maxScroll;
+    REQUIRE(tabs.scrollOffset() == maxScroll);
+    tabs.onLButtonDown(ScrollCenter(tabs.geometry().scrollLeftBtn));
+    REQUIRE(tabs.scrollButtonPressed());
+    CHECK(tabs.scrollOffset() == std::max(0, maxScroll - step));  // 立即回退一格
+    int ticks = 0;
+    while (tabs.scrollOffset() > 0 && ticks < 300) {
+        const int prev = tabs.scrollOffset();
+        tabs.onTimer(kScrollRepeatTimerId);
+        const int cur = tabs.scrollOffset();
+        CHECK(cur < prev);  // 每 tick 单调递减
+        CHECK(cur >= 0);    // 不越下界
+        ++ticks;
+    }
+    REQUIRE(tabs.scrollOffset() == 0);
+    for (int i = 0; i < 5; ++i) {
+        tabs.onTimer(kScrollRepeatTimerId);  // 到边界停表：后续 tick 不动
+        CHECK(tabs.scrollOffset() == 0);
+    }
+    CHECK_FALSE(tabs.geometry().scrollLeftEnabled);  // ‹ 置灰
+    tabs.onLButtonUp({-9999, -9999});
+    CHECK_FALSE(tabs.scrollButtonPressed());
+}
+
+// TC-010：边界 ‹ 按下 no-op（不步进、不记录按下态、合成 tick 无效果）
+TEST_CASE("TabStrip 滚动按钮：边界 ‹ 按下 no-op（TC-010）", "[tabs]") {
+    TabStrip tabs;
+    FillScrollFixture(tabs);
+    REQUIRE(tabs.scrollOffset() == 0);
+    REQUIRE_FALSE(tabs.geometry().scrollLeftEnabled);
+    tabs.onLButtonDown(ScrollCenter(tabs.geometry().scrollLeftBtn));
+    CHECK(tabs.scrollOffset() == 0);
+    CHECK_FALSE(tabs.scrollButtonPressed());
+    tabs.onTimer(kScrollRepeatTimerId);
+    CHECK(tabs.scrollOffset() == 0);
+    CHECK_FALSE(tabs.scrollButtonPressed());
+    tabs.onLButtonUp({0, 0});  // 无按下态 up：no-op 安全
+    CHECK_FALSE(tabs.scrollButtonPressed());
+}
+
+// TC-011：收口矩阵（up 条外 / 捕获丢失 / 失焦 / setItems / removeRange 均终止连发）
+TEST_CASE("TabStrip 滚动按钮：收口矩阵（TC-011）", "[tabs]") {
+    TabStrip tabs;
+    FillScrollFixture(tabs);
+    tabs.onLButtonDown(ScrollCenter(tabs.geometry().scrollRightBtn));
+    REQUIRE(tabs.scrollButtonPressed());
+
+    SECTION("onLButtonUp 条外坐标：收口且后续 tick 不滚动") {
+        tabs.onLButtonUp({-9999, -9999});
+        CHECK_FALSE(tabs.scrollButtonPressed());
+        const int off = tabs.scrollOffset();
+        tabs.onTimer(kScrollRepeatTimerId);
+        CHECK(tabs.scrollOffset() == off);
+    }
+    SECTION("onCaptureChanged：捕获丢失收口") {
+        tabs.onCaptureChanged();
+        CHECK_FALSE(tabs.scrollButtonPressed());
+        const int off = tabs.scrollOffset();
+        tabs.onTimer(kScrollRepeatTimerId);
+        CHECK(tabs.scrollOffset() == off);
+    }
+    SECTION("onWindowKillFocus：失焦收口") {
+        tabs.onWindowKillFocus();
+        CHECK_FALSE(tabs.scrollButtonPressed());
+        const int off = tabs.scrollOffset();
+        tabs.onTimer(kScrollRepeatTimerId);
+        CHECK(tabs.scrollOffset() == off);
+    }
+    SECTION("setItems 外部整表重建：安全终止") {
+        tabs.setItems({{L"X.txt", false}});
+        CHECK_FALSE(tabs.scrollButtonPressed());
+        const int off = tabs.scrollOffset();
+        tabs.onTimer(kScrollRepeatTimerId);
+        CHECK(tabs.scrollOffset() == off);
+    }
+    SECTION("removeRange 外部删除：安全终止") {
+        tabs.removeRange(0, 1);
+        CHECK_FALSE(tabs.scrollButtonPressed());
+        const int off = tabs.scrollOffset();
+        tabs.onTimer(kScrollRepeatTimerId);
+        CHECK(tabs.scrollOffset() == off);
+    }
+}
+
+// TC-012：与拖拽互斥（拖拽态按钮不响应；按钮按下态不改变 dragVisualOffsets 与
+// 拖拽进入条件——会话收口后拖拽照常进入）
+TEST_CASE("TabStrip 滚动按钮：与拖拽互斥（TC-012）", "[tabs]") {
+    TabStrip tabs;
+    FillScrollFixture(tabs);
+    int dragThresh = std::max(GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG));
+    if (dragThresh <= 0) dragThresh = 4;
+
+    // 方向 A：拖拽态中按下滚动按钮 → 不响应（拖拽路由优先，状态与偏移不变）
+    TabStripGeometry g = tabs.geometry();
+    const POINT press{ScrollCenter(g.tabs[0].bounds)};
+    tabs.onLButtonDown(press);
+    tabs.onMouseMove({press.x + dragThresh + 2, press.y});
+    REQUIRE(tabs.dragging());
+    const std::vector<int> offsInDrag = tabs.dragVisualOffsets();
+    tabs.onLButtonDown(ScrollCenter(tabs.geometry().scrollRightBtn));
+    CHECK(tabs.dragging());
+    CHECK_FALSE(tabs.scrollButtonPressed());
+    CHECK(tabs.dragVisualOffsets() == offsInDrag);
+    CHECK(tabs.onKeyDown(VK_ESCAPE, false));  // Esc 收口拖拽
+    CHECK_FALSE(tabs.dragging());
+
+    // 方向 B：按钮按下会话中 Tab down/move 被忽略——不激活、不进拖拽、偏移恒 0
+    tabs.onLButtonDown(ScrollCenter(tabs.geometry().scrollRightBtn));
+    REQUIRE(tabs.scrollButtonPressed());
+    g = tabs.geometry();
+    const POINT p2{ScrollCenter(g.tabs[0].bounds)};
+    const int activeBefore = tabs.activeIndex();
+    tabs.onLButtonDown(p2);  // 按下态持有指针：忽略
+    CHECK(tabs.scrollButtonPressed());
+    CHECK(tabs.activeIndex() == activeBefore);  // 未被激活改写
+    CHECK_FALSE(tabs.dragging());
+    tabs.onMouseMove({p2.x + dragThresh + 5, p2.y});  // 越阈值也不进入拖拽
+    CHECK_FALSE(tabs.dragging());
+    CHECK(tabs.dragVisualOffsets() == std::vector<int>{0, 0, 0});
+    tabs.onLButtonUp(p2);  // 收口连发会话
+    CHECK_FALSE(tabs.scrollButtonPressed());
+    CHECK_FALSE(tabs.dragging());
+    CHECK(tabs.dragVisualOffsets() == std::vector<int>{0, 0, 0});
+
+    // 收口后拖拽进入条件不受此前按钮会话影响：滚回 0 后 fresh down + 越阈值
+    // move 照常拖起（被拖项跟随生效）
+    for (int i = 0; i < 10; ++i) {
+        tabs.onMouseWheel(true, -WHEEL_DELTA);  // 滚回 0（既有用例同款复位手法）
+    }
+    REQUIRE(tabs.scrollOffset() == 0);
+    g = tabs.geometry();
+    const POINT p4{ScrollCenter(g.tabs[0].bounds)};
+    tabs.onLButtonDown(p4);
+    tabs.onMouseMove({p4.x + dragThresh + 2, p4.y});
+    CHECK(tabs.dragging());
+    CHECK(tabs.dragVisualOffsets()[0] == dragThresh + 2);  // 跟随生效（未触钳制）
+    CHECK(tabs.onKeyDown(VK_ESCAPE, false));  // 收口
+    CHECK_FALSE(tabs.dragging());
+    CHECK_FALSE(tabs.scrollButtonPressed());
+}
+
+// TC-013：悬停进入/离开按钮（hoveredScrollButton 变化；hitTab 查询结果不变）
+TEST_CASE("TabStrip 滚动按钮：悬停进入与离开（TC-013）", "[tabs]") {
+    TabStrip tabs;
+    FillScrollFixture(tabs);
+    for (int i = 0; i < 200; ++i) {
+        tabs.onMouseWheel(true, WHEEL_DELTA);  // 滚满：按钮区无 Tab bounds（语义干净）
+    }
+    const TabStripGeometry g = tabs.geometry();
+    CHECK(tabs.hoveredScrollButton() == TabScrollButton::None);
+    const POINT rc = ScrollCenter(g.scrollRightBtn);
+    tabs.onMouseMove(rc);
+    CHECK(tabs.hoveredScrollButton() == TabScrollButton::Right);   // 进入按钮
+    CHECK(tabs.hitTab(rc) == -1);
+    const POINT tc = ScrollCenter(g.tabs[2].bounds);
+    const int hitBefore = tabs.hitTab(tc);
+    tabs.onMouseMove(tc);
+    CHECK(tabs.hoveredScrollButton() == TabScrollButton::None);    // 离开按钮
+    CHECK(tabs.hitTab(rc) == -1);                                  // 命中查询不受悬停影响
+    CHECK(tabs.hitTab(tc) == hitBefore);
+    tabs.onMouseMove(rc);
+    CHECK(tabs.hoveredScrollButton() == TabScrollButton::Right);
+    tabs.onMouseLeave();                                           // 离开条区：清悬停
+    CHECK(tabs.hoveredScrollButton() == TabScrollButton::None);
+    CHECK(tabs.hitTab(rc) == -1);
+}
+
+// TC-014：200% DPI 换算复核（无窗口夹具取系统 DPI，无法强制 192：纯函数与 token
+// 按 192 DPI 显式复核；几何随 DPI 的正确性由 TC-002 的 Scale 推导断言覆盖）
+TEST_CASE("Tab 滚动按钮：200% DPI 纯函数换算（TC-014）", "[tabs]") {
+    constexpr UINT dpi200 = 192;
+    const std::vector<int> w3(3, 100);
+    // 3×Scale(100)+2×Scale(2) = 608：700 放得下 / 608 恰好 / 607 放不下（按 Scale 换算）
+    CHECK_FALSE(TabScrollButtonsNeeded(w3, 700, dpi200));
+    CHECK_FALSE(TabScrollButtonsNeeded(w3, 608, dpi200));
+    CHECK(TabScrollButtonsNeeded(w3, 607, dpi200));
+    CHECK(TabScrollButtonsNeeded(std::vector<int>(4, 100), 608, dpi200));  // 4×200+3×4=812
+    CHECK_FALSE(TabScrollButtonsNeeded({}, 609, dpi200));
+    // token 随 DPI 放大一倍（按钮宽/步进的几何一致性基础）
+    CHECK(Scale(tab_metrics::ScrollButtonWidth, dpi200) ==
+          2 * Scale(tab_metrics::ScrollButtonWidth, 96));
+    CHECK(Scale(tab_metrics::WheelStep, dpi200) == 2 * Scale(tab_metrics::WheelStep, 96));
 }

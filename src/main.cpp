@@ -165,6 +165,7 @@ constexpr UINT kMsgDocListSelftestStage = WM_APP + 13;
 //   tooltip / 5 = 转发队列消化重试 / 6 = Tab 拖拽让位动画（kDragAnimTimerId）
 //   7 = 外部文件改动检测轮询（kTimerFileWatch）
 //   8 = 文档列表面板 tooltip（kDocListTooltipTimerId）
+//   9 = Tab 滚动按钮连发（kScrollRepeatTimerId，tabs.h 公开）
 constexpr UINT_PTR kTimerSessionFlush = 1;
 // M5 转发队列消化重试定时器（模态对话框打开期间推迟消化，防重入叠加）
 constexpr UINT_PTR kTimerForwardDrainRetry = 5;
@@ -2110,6 +2111,66 @@ void RunTabsSelftestStage() {
             g_tabs.onMouseWheel(true, -WHEEL_DELTA);
         }
         ok = ok && g_tabs.scrollOffset() == 0;
+        // —— 滚动按钮（溢出时右端并排：几何 / 初始可用态 / 单击步进 / 合成节拍连发 /
+        //    边界钳制置灰 / ‹ 回滚到 0 / 禁用态 no-op。上面滚轮断言已把 offset 复位 0，
+        //    按钮断言从 0 起，顺序上互不干扰）——
+        geo = g_tabs.geometry();
+        const int btnW = ui::Scale(ui::tab_metrics::ScrollButtonWidth, dpi);
+        const RECT fullArea = g_tabs.areaRect();  // 完整 tabArea（按钮贴其右缘）
+        ok = ok && !IsRectEmpty(&geo.scrollLeftBtn) && !IsRectEmpty(&geo.scrollRightBtn) &&
+             geo.scrollLeftBtn.right - geo.scrollLeftBtn.left == btnW &&
+             geo.scrollRightBtn.right - geo.scrollRightBtn.left == btnW &&
+             geo.scrollLeftBtn.right == geo.scrollRightBtn.left &&
+             geo.scrollRightBtn.right == fullArea.right &&
+             geo.scrollLeftBtn.top == fullArea.top &&
+             geo.scrollLeftBtn.bottom == fullArea.bottom &&
+             geo.area.right == fullArea.right - 2 * btnW &&  // Tab 视图右缘左移两个按钮宽
+             !geo.scrollLeftEnabled && geo.scrollRightEnabled;  // 初始 offset=0 三态
+        const auto btnCenter = [](const RECT& r) {
+            return POINT{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+        };
+        const int stepPx = ui::Scale(ui::tab_metrics::WheelStep, dpi);
+        // 单击 ›：立即步进一格（clamp），随后松手收口
+        geo = g_tabs.geometry();
+        g_tabs.onLButtonDown(btnCenter(geo.scrollRightBtn));
+        ok = ok && g_tabs.scrollOffset() == std::min(stepPx, geo.maxScroll) &&
+             g_tabs.scrollButtonPressed() && g_tabs.geometry().scrollLeftEnabled;
+        g_tabs.onLButtonUp(btnCenter(geo.scrollRightBtn));
+        ok = ok && !g_tabs.scrollButtonPressed();
+        // 按住 ›：合成节拍（id 9）连发递增，到 maxScroll 钳制（› 置灰），后续 tick 不动
+        g_tabs.onLButtonDown(btnCenter(g_tabs.geometry().scrollRightBtn));
+        const int maxScroll = g_tabs.geometry().maxScroll;
+        bool climbed = g_tabs.scrollOffset() > 0 && g_tabs.scrollOffset() <= maxScroll;
+        for (int i = 0; i < 300 && g_tabs.scrollOffset() < maxScroll; ++i) {
+            const int prev = g_tabs.scrollOffset();
+            g_tabs.onTimer(ui::kScrollRepeatTimerId);
+            climbed = climbed && g_tabs.scrollOffset() > prev &&
+                      g_tabs.scrollOffset() <= maxScroll;  // 每 tick 单调递增且钳制
+        }
+        ok = ok && climbed && g_tabs.scrollOffset() == maxScroll &&
+             !g_tabs.geometry().scrollRightEnabled && g_tabs.scrollButtonPressed();
+        for (int i = 0; i < 5; ++i) {
+            g_tabs.onTimer(ui::kScrollRepeatTimerId);  // 到边界停表语义：后续 tick 不动
+        }
+        ok = ok && g_tabs.scrollOffset() == maxScroll;
+        g_tabs.onLButtonUp(btnCenter(g_tabs.geometry().scrollRightBtn));
+        // 按住 ‹：回滚递减至 0 钳制（‹ 置灰）
+        g_tabs.onLButtonDown(btnCenter(g_tabs.geometry().scrollLeftBtn));
+        ok = ok && g_tabs.scrollOffset() == std::max(0, maxScroll - stepPx) &&
+             g_tabs.scrollButtonPressed();
+        bool fell = true;
+        for (int i = 0; i < 300 && g_tabs.scrollOffset() > 0; ++i) {
+            const int prev = g_tabs.scrollOffset();
+            g_tabs.onTimer(ui::kScrollRepeatTimerId);
+            fell = fell && g_tabs.scrollOffset() < prev && g_tabs.scrollOffset() >= 0;
+        }
+        ok = ok && fell && g_tabs.scrollOffset() == 0 &&
+             !g_tabs.geometry().scrollLeftEnabled && g_tabs.scrollButtonPressed();
+        g_tabs.onLButtonUp(btnCenter(g_tabs.geometry().scrollLeftBtn));
+        ok = ok && !g_tabs.scrollButtonPressed();
+        // 禁用态（已在边界）‹ 按下：no-op——不步进、不记录按下态、不起表
+        g_tabs.onLButtonDown(btnCenter(g_tabs.geometry().scrollLeftBtn));
+        ok = ok && g_tabs.scrollOffset() == 0 && !g_tabs.scrollButtonPressed();
         g_stTabsOverflow = ok;
         PostMessageW(g_mainWindow, kMsgTabsSelftestStage, 0, 0);
     } else if (g_tabsStage == 6) {
@@ -2117,6 +2178,13 @@ void RunTabsSelftestStage() {
         // —— 场景 7：清空 → 欢迎页 → 重新出现 Tab ——
         g_tabs.removeRange(0, g_tabs.count());
         bool ok = g_tabs.count() == 0 && g_tabs.activeIndex() == -1 && g_tabs.focusIndex() == -1;
+        // 清空后滚动按钮消失（显隐纯函数空表恒 false → 两矩形均为空矩形）
+        {
+            const ui::TabStripGeometry cleared = g_tabs.geometry();
+            ok = ok && IsRectEmpty(&cleared.scrollLeftBtn) &&
+                 IsRectEmpty(&cleared.scrollRightBtn) && !cleared.scrollLeftEnabled &&
+                 !cleared.scrollRightEnabled;
+        }
         RECT br = g_welcome.buttonRect();
         const POINT bc{(br.left + br.right) / 2, (br.top + br.bottom) / 2};
         ok = ok && br.right > br.left && g_welcome.hitButton(bc);
@@ -2177,7 +2245,8 @@ void RunTabsSelftestStage() {
           << (g_stTabsDragEdge ? "PASS" : "FAIL") << "\n";
         f << "scenario=tab context menu popup and close-right command callback: "
           << (g_stTabsContext ? "PASS" : "FAIL") << "\n";
-        f << "scenario=overflow horizontal scroll with clamping and hit routing: "
+        f << "scenario=overflow horizontal scroll + scroll buttons (geometry, enabled "
+             "states, click step, synthetic repeat ticks, edge clamp, rollback): "
           << (g_stTabsOverflow ? "PASS" : "FAIL") << "\n";
         f << "scenario=clear all shows welcome page, open button routes OpenDialog: "
           << (g_stTabsWelcome ? "PASS" : "FAIL") << "\n";
@@ -5732,11 +5801,12 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         const UINT dpi = ui::WindowDpi(hwnd);
         const int capH = ui::Scale(ui::metrics::CaptionHeight, dpi);
-        // 拖拽中（捕获把松手重定向到主窗口，可发生在条外/编辑区上方）或标题栏
-        // Tab 区内的纯点击松手（判定与 WM_LBUTTONDOWN 同款）→ 收口 TabStrip
-        //（提交拖拽 / 清按下记录）；非拖拽且标题栏外不拦截——编辑区
-        //（Scintilla 子窗口）等维持既有 DefWindowProc 原路径。
-        if (g_tabs.dragging() || pt.y < capH) {
+        // 拖拽中（捕获把松手重定向到主窗口，可发生在条外/编辑区上方）、滚动按钮
+        // 连发按下中（同款捕获重定向）或标题栏 Tab 区内的纯点击松手（判定与
+        // WM_LBUTTONDOWN 同款）→ 收口 TabStrip（提交拖拽 / 连发收口 / 清按下记录）；
+        // 非拖拽且标题栏外不拦截——编辑区（Scintilla 子窗口）等维持既有
+        // DefWindowProc 原路径。
+        if (g_tabs.dragging() || g_tabs.scrollButtonPressed() || pt.y < capH) {
             g_tabs.onLButtonUp(pt);
             return 0;
         }

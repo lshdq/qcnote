@@ -6,6 +6,13 @@
 //                                  结果向下取整、饱和回退最小宽 + 横向滚动）
 //   ComputeTabStripGeometry    —— 几何纯函数：各 Tab 本体/文字/● 标记矩形、分隔线可见性、
 //                                  内容宽/溢出判定/最大滚动量（布局/命中/绘制三方共用）
+//   TabScrollButtonsNeeded     —— 滚动按钮显隐纯函数（DEC-001 前馈式）：全部 Tab 压到
+//                                  最小宽仍放不下完整 tabArea 才显示——只依赖 Tab 数与
+//                                  完整区宽、与当前显示/滚动状态无关（临界增删不闪烁）。
+//                                  显示时 Tab 视图 = 完整区右缘左移两个按钮宽（g.area
+//                                  即视图：裁剪/拖拽钳制/scrollIntoView 自动生效），
+//                                  ‹ › 并排贴完整区右缘（DEC-002 高 = 标题栏整行高）；
+//                                  不显示时视图 == 完整区、按钮空矩形，几何逐像素不变
 //   TabDragSwapIndex           —— 拖拽中点交换判定纯函数（链式相邻交换的历史口径，保留供
 //                                  原单测覆盖；拖拽路径已改用 TabDragInsertIndex——DEC-002）
 //   TabDragInsertIndex         —— 拖拽插入槽位判定纯函数（DEC-002 压缩流中点）：抽掉被拖
@@ -16,6 +23,13 @@
 //                                  |Δ|≤落位阈值时精确取目标（单调不越目标、有限帧收敛）
 //   TabStrip                   —— 数据（TabItem mock，M2 换文档系统）+ 绘制 + 交互
 //                                  （激活点击/右键菜单/键盘导航/滚轮滚动/tooltip/
+//                                  滚动按钮：点击步进一格（WheelStep 同滚轮口径）/
+//                                  按住连发（300ms 首延 → 每 tick 步进后重设 60ms，
+//                                  id 9）→ 到边界停表并置灰（颜色淡化 + 线宽 2→1px
+//                                  形状线索，DEC-003）→ 松手（含拖出标题栏）/捕获
+//                                  丢失/失焦/外部重建数据统一收口（无残留计时器与
+//                                  捕获）；与拖拽互斥：拖拽态按钮不响应、按钮按下态
+//                                  不参与拖拽判定；命中经 hitScrollButton）/
 //                                  拖拽重排：视觉偏移式（DEC-001，拖拽期间 items_/
 //                                  active/focus 零改动）——越阈值拖起后被拖 Tab 水平
 //                                  跟随光标（钳制条内），邻居经 WM_TIMER 缓动让位
@@ -24,9 +38,9 @@
 //                                  收口（清状态 + 停表 + 重绘回原位，不回调）——详见
 //                                  tabs.cpp 头注释）
 //
-// 命中链整合：Tab 本体与「溢出滚动区」归 HTCLIENT（main.cpp 在 ComputeCaptionHitTest
-// 返回 HTCAPTION 后追加 hitInteractive 判定）；未溢出时空白区维持 HTCAPTION（可拖动
-// 窗口/双击最大化）——对齐旧 QML tabsOverflow 语义。
+// 命中链整合：Tab 本体、滚动按钮与「溢出滚动区」归 HTCLIENT（main.cpp 在
+// ComputeCaptionHitTest 返回 HTCAPTION 后追加 hitInteractive 判定）；未溢出时
+// 空白区维持 HTCAPTION（可拖动窗口/双击最大化）——对齐旧 QML tabsOverflow 语义。
 //
 // 右键菜单复用 MenuHost/MenuModel（ui/menu）：命令经 track 返回值 → onTabContextCommand
 // 上抛（组装层接 A3 关闭流程），期间 uiLocked 语义走 MenuHost onOpened/onClosed。
@@ -92,13 +106,24 @@ constexpr int DragAnimTimerMs = 10;     // 让位动画 WM_TIMER 请求间隔（
                                         // ~15.6ms ≈ 64fps；收敛即停表，无残留计时器）
 constexpr int DragAnimSnapPx = 1;       // 让位动画精确落位阈值（|Δ|≤1px 直接取目标，
                                         // 保证有限帧内终止——ApproachPx 共用）
+constexpr int ScrollButtonWidth = 24;   // 滚动按钮宽（DEC-002 高 = 标题栏整行高；
+                                        // Chrome 式并排贴 tabArea 右缘、溢出时成对显示，
+                                        // 不侵蚀 TabAreaRightGap）
+constexpr int ScrollRepeatDelayMs = 300;  // 滚动按钮连发首延（down 立即步进一格后起表）
+constexpr int ScrollRepeatMs = 60;      // 连发节拍（每 tick 步进后重设；到边界停表）
 }  // namespace tab_metrics
 
 // 拖拽让位动画计时器 id（主窗口宿主 id 分配：1 会话轮询 / 2 Tab tooltip / 3 工具栏 /
-// 4 状态栏 / 5 转发重试 / 6 本表 / 8 文档列表 tooltip（kDocListTooltipTimerId，
-// 见 doclist.h）——单窗口内互斥，见 main.cpp 分配表）。头文件公开供
-// 单测/selftest 合成节拍直驱 onTimer（DEC-004 测试缝的同源约定）。
+// 4 状态栏 / 5 转发重试 / 6 本表 / 7 外部文件改动检测轮询（kTimerFileWatch，main.cpp）/
+// 8 文档列表 tooltip（kDocListTooltipTimerId，见 doclist.h）/ 9 下方滚动按钮连发表
+// ——单窗口内互斥，见 main.cpp 分配表）。头文件公开供单测/selftest 合成节拍直驱
+// onTimer（DEC-004 测试缝的同源约定）。
 constexpr UINT_PTR kDragAnimTimerId = 6;
+
+// 滚动按钮连发计时器 id（同上分配表第 9 号；down 起表 300ms 首延 → 每 tick 步进后
+// 重设 60ms，到边界停表）。头文件公开供单测/selftest 合成节拍直驱 onTimer
+//（同 DEC-004 测试缝约定）。
+constexpr UINT_PTR kScrollRepeatTimerId = 9;
 
 // ---------------------------------------------------------------------------
 // 宽度自适应（纯函数；输入自然宽、输出分配宽，均物理像素）
@@ -114,6 +139,11 @@ constexpr UINT_PTR kDragAnimTimerId = 6;
 //   5) 收缩饱和（D ≥ C）：全部取最小宽，由横向滚动接管。
 std::vector<int> DistributeTabWidths(const std::vector<int>& naturalWidths, int areaWidth,
                                      UINT dpi);
+
+// 滚动按钮显隐（纯函数，DEC-001 前馈式）：n·Scale(MinWidth) + Scale(Spacing)·(n−1)
+// > areaWidth（全部 Tab 压到最小宽仍放不下完整区）→ true。只依赖 Tab 数与完整区宽，
+// 与当前是否已显示/滚动偏移无关——单调无滞后，临界增删不闪烁；空表恒 false。
+bool TabScrollButtonsNeeded(const std::vector<int>& naturalWidths, int areaWidth, UINT dpi);
 
 // ---------------------------------------------------------------------------
 // 几何（纯函数；宽度由 DistributeTabWidths 产出，markWidthPx 为 ● 标记实测宽）
@@ -134,6 +164,12 @@ struct TabStripGeometry {
     int viewWidth = 0;          // 可视宽（area 宽）
     int maxScroll = 0;          // 最大滚动偏移（contentWidth − viewWidth，不小于 0）
     bool overflow = false;      // contentWidth > viewWidth
+    // —— 滚动按钮（显隐见 TabScrollButtonsNeeded；不显示时两矩形均为空矩形，
+    //     可用态恒 false——既有几何路径零变化）——
+    RECT scrollLeftBtn{};       // ‹ 并排贴完整 tabArea 右缘（高 = 标题栏整行高，DEC-002）
+    RECT scrollRightBtn{};      // › 紧邻 ‹ 右侧、右缘贴完整区右缘
+    bool scrollLeftEnabled = false;   // offset > 0（到边界置灰：颜色淡化 + 线宽线索）
+    bool scrollRightEnabled = false;  // offset < maxScroll
 };
 
 // items 与 widths 等长传入（内部取小者防御）；scrollOffset 由调用方钳制后传入。
@@ -190,6 +226,9 @@ std::wstring AccessibleTabName(const TabItem& item);
 // Tab 条组件（mock 数据驱动；M2 接真实文档系统）
 // ---------------------------------------------------------------------------
 
+// 滚动按钮命中枚举（TabStrip::hitScrollButton 返回；None = 未命中或按钮未显示）
+enum class TabScrollButton { None, Left, Right };
+
 class TabStrip {
 public:
     void attach(HWND hwnd, MenuHost* menuHost);
@@ -221,6 +260,9 @@ public:
     int scrollOffset() const { geometry(); return scrollOffset_; }
     int focusIndex() const { return focusIndex_; }  // 键盘焦点（仅指示，非活动文档）
     bool dragging() const { return dragging_; }     // 拖拽态（组装层消息路由查询）
+    // —— 滚动按钮只读测试缝（DEC-004 同源约定）——
+    bool scrollButtonPressed() const { return scrollBtnPressed_; }  // 连发按下会话中
+    TabScrollButton hoveredScrollButton() const { return hoverScrollBtn_; }
     int dragInsertIndex() const {                  // 插入槽位（压缩流中点判定；提交 to；
         return dragInsertIndex_;                    // 非拖拽态 -1——DEC-004 只读测试缝）
     }
@@ -230,6 +272,8 @@ public:
     // —— 命中（窗口客户区坐标；供 main.cpp 的 NCHITTEST/鼠标路由）——
     int hitTab(POINT clientPt) const;               // Tab 本体 → index；空白 -1
     bool hitInteractive(POINT clientPt) const;      // Tab 本体或溢出滚动区（→HTCLIENT）
+    TabScrollButton hitScrollButton(POINT clientPt) const;  // 滚动按钮 → Left/Right；
+                                                            // 未命中/未显示 None
 
     // —— 交互（main.cpp 转发；坐标为客户区）——
     void onMouseMove(POINT clientPt);
@@ -274,6 +318,14 @@ private:
     void resetPressAndDragState();      // 外部数据重建：安全终止（不回调）
     void armDragAnimTimer();            // 起让位动画表（10ms；无 hwnd 跳过）
     void killDragAnimTimer();           // 停让位动画表（仅自己持有才杀）
+    // —— 滚动按钮（Chrome 式左右切换；显隐/几何见 TabScrollButtonsNeeded/geometry）——
+    void stepScroll(TabScrollButton btn);        // 步进一格（WheelStep，clamp [0,maxScroll]）
+    void endScrollPress();              // 连发收口：停表+清按下态+仅自己持有才释放捕获
+    void armScrollRepeatTimer(UINT intervalMs);  // 起连发表（SetTimer 重设即刷新周期）
+    void killScrollRepeatTimer();       // 停连发表（仅自己持有才杀）
+    void paintScrollButtons(HDC dc, const TabStripGeometry& g, const ThemePalette& pal,
+                            UINT dpi) const;  // 视图裁剪外画 ‹ ›（悬停/按下高亮、
+                                              // 禁用态线宽形状线索）
     void openContextMenu(int index, POINT clientPt);
     void openContextMenuAtFocus();   // Menu 键 / Shift+F10
     void armTooltipTimer();
@@ -302,6 +354,11 @@ private:
     std::vector<int> dragVisualDx_; // 邻居当前视觉偏移（动画值；被拖项同步为 followDx_）
     std::vector<int> dragTargetDx_; // 邻居目标偏移（让位/回位终点）
     bool dragAnimArmed_ = false;    // 让位动画表在跑（仅自己持有才杀）
+    // —— 滚动按钮状态（与拖拽互斥：拖拽态按钮不响应，按钮按下态不参与拖拽判定）——
+    bool scrollBtnPressed_ = false;            // 连发按下会话（up/捕获/失焦/重建收口）
+    TabScrollButton scrollPressedBtn_ = TabScrollButton::None;  // 按下中的按钮
+    bool scrollRepeatArmed_ = false;           // 连发表在跑（仅自己持有才杀）
+    TabScrollButton hoverScrollBtn_ = TabScrollButton::None;    // 按钮 hover 高亮
     // 键盘焦点环可见性（对齐 QML activeFocus 语义）：仅键盘导航后显示，鼠标点击/
     // 窗口失焦隐藏；focusIndex 本身始终维护（键盘导航的起点状态）
     bool focusVisible_ = false;

@@ -12,7 +12,11 @@
 // 变动——清状态 + 停表 + 重绘即回原位，不回调），外部 setItems/removeRange 到达
 // 时安全终止（不回调）。真实按钮会话在 move 中防呆检测左键已松（up 丢失）按取消
 // 收口；selftest/单测的合成驱动（down 时刻采样无真实按钮）豁免该检测，由显式
-// up/Esc/捕获丢失收口。
+// up/Esc/捕获丢失收口。滚动按钮（Chrome 式左右切换，需求 Tab条滚动按钮）：显隐经
+// TabScrollButtonsNeeded 前馈纯函数（DEC-001），显示时 Tab 视图右缘左移两个按钮宽
+// （g.area 即视图，裁剪/拖拽钳制/scrollIntoView 自动生效）；点击步进一格 + 按住连发
+// （id 9：300ms 首延 → 每 tick 步进后重设 60ms，到边界停表保持按下态）；
+// 松手（任意坐标）/捕获丢失/失焦/外部重建数据统一收口，无残留计时器与捕获。
 #include "tabs.h"
 
 #include <algorithm>
@@ -26,7 +30,11 @@ namespace ui {
 
 namespace {
 constexpr wchar_t kUnsavedMarkText[] = L"●";  // 未保存标记（形状即线索）
-constexpr UINT_PTR kTipTimerId = 2;           // tooltip 延迟计时器 id（主窗口宿主 id 分配：1 会话轮询 / 2 Tab / 3 工具栏 / 4 状态栏 / 5 转发重试 / 6 Tab 拖拽让位动画（kDragAnimTimerId，tabs.h 公开），见 main.cpp）
+// —— 用户可见滚动按钮名称（对齐 titlebar.cpp kName* 约定：常量承载语义，供后续
+//    UIA provider 接入复用；本组件不弹按钮 tooltip，暂无其他消费方）——
+constexpr wchar_t kNameScrollLeft[] = L"向左滚动标签";
+constexpr wchar_t kNameScrollRight[] = L"向右滚动标签";
+constexpr UINT_PTR kTipTimerId = 2;           // tooltip 延迟计时器 id（主窗口宿主 id 分配：1 会话轮询 / 2 Tab / 3 工具栏 / 4 状态栏 / 5 转发重试 / 6 Tab 拖拽让位动画（kDragAnimTimerId，tabs.h 公开）/ 7 外部文件改动检测（kTimerFileWatch）/ 8 文档列表 tooltip / 9 Tab 滚动按钮连发（kScrollRepeatTimerId，tabs.h 公开），见 main.cpp）
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -73,6 +81,19 @@ std::vector<int> DistributeTabWidths(const std::vector<int>& naturalWidths, int 
         out[static_cast<size_t>(i)] = static_cast<int>(std::floor(c - ratio * (c - minW)));
     }
     return out;
+}
+
+// 滚动按钮显隐（DEC-001 前馈式）：公式只依赖 Tab 数与完整区宽（自然宽值本身不
+// 参与——判定口径是「压到最小宽后是否仍放不下」），与当前显示/滚动状态无关。
+bool TabScrollButtonsNeeded(const std::vector<int>& naturalWidths, int areaWidth, UINT dpi) {
+    const int n = static_cast<int>(naturalWidths.size());
+    if (n <= 0) {
+        return false;  // 空表恒 false
+    }
+    const long long needed =
+        static_cast<long long>(n) * Scale(tab_metrics::MinWidth, dpi) +
+        static_cast<long long>(n - 1) * Scale(tab_metrics::Spacing, dpi);
+    return needed > std::max(0, areaWidth);
 }
 
 // ---------------------------------------------------------------------------
@@ -311,6 +332,7 @@ void TabStrip::detach() {
     items_.clear();
     naturalWidths_.clear();
     activeIndex_ = focusIndex_ = hoverIndex_ = -1;
+    hoverScrollBtn_ = TabScrollButton::None;
     scrollOffset_ = 0;
     hwnd_ = nullptr;
     menuHost_ = nullptr;
@@ -374,6 +396,7 @@ void TabStrip::removeRange(int from, int to) {
     activeIndex_ = clamp(activeIndex_);
     focusIndex_ = clamp(focusIndex_);
     hoverIndex_ = -1;
+    hoverScrollBtn_ = TabScrollButton::None;  // 按钮显隐随数量变化：悬停态一并清除
     hideTooltip();
     markDirtyAndInvalidate();
 }
@@ -439,18 +462,36 @@ RECT TabStrip::areaRect() const {
 
 TabStripGeometry TabStrip::geometry() const {
     recomputeNatural();
-    const RECT area = areaRect();
+    const RECT full = areaRect();  // 完整 tabArea（按钮矩形/hitInteractive/invalidate 以它为准）
     const UINT dpi = WindowDpi(hwnd_);
+    // 滚动按钮显隐（DEC-001 前馈式纯函数）：需要时视图右缘左移两个按钮宽，
+    // g.area 即视图（裁剪/拖拽钳制/scrollIntoView 经既有路径自动生效）；不需要时
+    // 视图 == 完整区，与旧几何逐像素一致
+    const bool needButtons =
+        TabScrollButtonsNeeded(naturalWidths_, full.right - full.left, dpi);
+    RECT view = full;
+    if (needButtons) {
+        view.right -= 2 * Scale(tab_metrics::ScrollButtonWidth, dpi);
+    }
     const std::vector<int> widths =
-        DistributeTabWidths(naturalWidths_, area.right - area.left, dpi);
+        DistributeTabWidths(naturalWidths_, view.right - view.left, dpi);
     TabStripGeometry g = ComputeTabStripGeometry(items_, activeIndex_, widths, markWidthPx_,
-                                                 area, dpi, scrollOffset_);
+                                                 view, dpi, scrollOffset_);
     const int clamped = std::clamp(scrollOffset_, 0, g.maxScroll);
     if (clamped != scrollOffset_) {
         scrollOffset_ = clamped;  // 数据/尺寸变化后惰性钳制（滚动不越过最大值）
-        g = ComputeTabStripGeometry(items_, activeIndex_, widths, markWidthPx_, area, dpi,
+        g = ComputeTabStripGeometry(items_, activeIndex_, widths, markWidthPx_, view, dpi,
                                     clamped);
     }
+    if (needButtons) {
+        // 按钮并排贴完整区右缘（高 = 标题栏整行高，DEC-002；TabAreaRightGap 不侵蚀）
+        const int w = Scale(tab_metrics::ScrollButtonWidth, dpi);
+        g.scrollLeftBtn = {full.right - 2 * w, full.top, full.right - w, full.bottom};
+        g.scrollRightBtn = {full.right - w, full.top, full.right, full.bottom};
+    }
+    // 可用态三态：‹ ⟺ offset>0、› ⟺ offset<maxScroll（中间值双启，边界单侧禁用）
+    g.scrollLeftEnabled = scrollOffset_ > 0;
+    g.scrollRightEnabled = scrollOffset_ < g.maxScroll;
     return g;
 }
 
@@ -470,6 +511,18 @@ bool TabStrip::hitInteractive(POINT clientPt) const {
         return true;  // 溢出：整个 tabArea 为滚动交互区（旧 QML tabsOverflow 语义）
     }
     return hitTab(clientPt) >= 0;  // 未溢出：仅 Tab 本体接管，空白区留给 HTCAPTION
+}
+
+TabScrollButton TabStrip::hitScrollButton(POINT clientPt) const {
+    const TabStripGeometry g = geometry();
+    // PtInRect 对空矩形（不显示）恒 FALSE——未溢出路径天然不命中
+    if (PtInRect(&g.scrollLeftBtn, clientPt)) {
+        return TabScrollButton::Left;
+    }
+    if (PtInRect(&g.scrollRightBtn, clientPt)) {
+        return TabScrollButton::Right;
+    }
+    return TabScrollButton::None;
 }
 
 std::vector<int> TabStrip::dragVisualOffsets() const {
@@ -591,6 +644,23 @@ void TabStrip::onMouseMove(POINT clientPt) {
             }
         }
     }
+    // —— 滚动按钮悬停（置于 Tab 悬停之前：按钮画在 Tab 视图之上、命中优先）。
+    //    位于拖拽判定之后：Tab 按下越阈值仍照常进入拖拽（按钮按下态不影响拖拽
+    //    判定），仅悬停高亮与 tooltip 让位 ——
+    const TabScrollButton btn = hitScrollButton(clientPt);
+    if (btn != TabScrollButton::None) {
+        if (hoverScrollBtn_ != btn || hoverIndex_ != -1) {
+            hoverScrollBtn_ = btn;
+            hoverIndex_ = -1;  // 进入按钮：Tab 悬停高亮让位
+            invalidateArea();
+        }
+        hideTooltip();
+        return;  // 按钮不弹 tooltip（悬停态仅高亮）
+    }
+    if (hoverScrollBtn_ != TabScrollButton::None) {
+        hoverScrollBtn_ = TabScrollButton::None;  // 离开按钮：恢复 Tab 悬停路径
+        invalidateArea();
+    }
     const int hit = hitTab(clientPt);
     if (hit == hoverIndex_) {
         return;
@@ -598,7 +668,9 @@ void TabStrip::onMouseMove(POINT clientPt) {
     hoverIndex_ = hit;
     invalidateArea();
     if (hit >= 0) {
-        armTooltipTimer();  // 进入新 Tab：重新计 600ms 延迟
+        if (!scrollBtnPressed_) {
+            armTooltipTimer();  // 进入新 Tab：重新计 600ms 延迟（连发按下期间不弹）
+        }
     } else {
         hideTooltip();
     }
@@ -609,12 +681,40 @@ void TabStrip::onMouseLeave() {
         hoverIndex_ = -1;
         invalidateArea();
     }
+    if (hoverScrollBtn_ != TabScrollButton::None) {
+        hoverScrollBtn_ = TabScrollButton::None;  // 清按钮悬停高亮
+        invalidateArea();
+    }
     hideTooltip();
 }
 
 void TabStrip::onLButtonDown(POINT clientPt) {
     if (dragging_) {
         return;  // 拖拽会话中的重复 down（防御）：忽略，保持状态一致
+    }
+    if (scrollBtnPressed_) {
+        return;  // 连发按下会话持有指针（捕获期误触/合成防御）：与拖拽同款互斥
+    }
+    // 滚动按钮命中优先于 Tab 本体（按钮画在视图之上；溢出滚动时 Tab bounds 可
+    // 延伸进按钮矩形下方，视觉上层是按钮）。禁用态（已在边界）按下 no-op：
+    // 不步进、不起表、不记录按下态
+    const TabScrollButton btn = hitScrollButton(clientPt);
+    if (btn != TabScrollButton::None) {
+        const TabStripGeometry g = geometry();
+        const bool enabled =
+            btn == TabScrollButton::Left ? g.scrollLeftEnabled : g.scrollRightEnabled;
+        if (!enabled) {
+            return;
+        }
+        if (hwnd_) {
+            SetCapture(hwnd_);  // 按住期间持续接收 move/up（失败由收口路径兜底）
+        }
+        stepScroll(btn);  // 立即步进一格（clamp [0, maxScroll]）
+        scrollBtnPressed_ = true;
+        scrollPressedBtn_ = btn;
+        armScrollRepeatTimer(tab_metrics::ScrollRepeatDelayMs);  // 300ms 首延
+        invalidateArea();  // 按下高亮
+        return;
     }
     const int hit = hitTab(clientPt);
     if (hit >= 0) {
@@ -630,6 +730,12 @@ void TabStrip::onLButtonDown(POINT clientPt) {
 }
 
 void TabStrip::onLButtonUp(POINT /*clientPt*/) {
+    if (scrollBtnPressed_) {
+        // 滚动按钮连发松手：任意坐标收口（含拖出标题栏后松手——组装层按
+        // scrollButtonPressed() 转发；up 坐标不参与判定）
+        endScrollPress();
+        return;
+    }
     if (!dragging_) {
         // 纯点击（或无按下）：激活已在 down 完成——仅清按下记录
         pressIndex_ = -1;
@@ -660,9 +766,15 @@ void TabStrip::onCaptureChanged() {
     if (dragging_) {
         cancelDrag();  // 捕获被夺走/释放：清状态+停表+重绘回原位，不回调
     }
+    if (scrollBtnPressed_) {
+        endScrollPress();  // 连发捕获丢失：停表+清按下态，无残留计时器与捕获
+    }
 }
 
 void TabStrip::onRButtonDown(POINT clientPt) {
+    if (hitScrollButton(clientPt) != TabScrollButton::None) {
+        return;  // 右键滚动按钮 no-op（不弹 Tab 菜单——按钮区可能压有 Tab bounds）
+    }
     const int hit = hitTab(clientPt);
     if (hit >= 0) {
         openContextMenu(hit, clientPt);  // 右键不激活该 Tab（A3）
@@ -729,6 +841,9 @@ void TabStrip::onWindowKillFocus() {
     if (dragging_) {
         cancelDrag();  // 失焦取消：清状态+停表+重绘回原位，不回调（需求取消路径 3）
     }
+    if (scrollBtnPressed_) {
+        endScrollPress();  // 失焦收口连发（同取消路径）
+    }
     if (focusVisible_) {
         focusVisible_ = false;
         invalidateArea();
@@ -759,6 +874,25 @@ void TabStrip::onTimer(UINT_PTR timerId) {
                                           tab_metrics::DragAnimApproachRatio);
         }
         invalidateArea();
+        return;
+    }
+    if (timerId == kScrollRepeatTimerId) {
+        // 滚动按钮连发节拍：按下态有效才步进；到边界停表（保持按下态，松手收口）；
+        // 否则重设 60ms 节拍。合成驱动（单测/selftest）无 hwnd 时经按下态直驱
+        if (!scrollBtnPressed_) {
+            killScrollRepeatTimer();  // 陈旧节拍防御（收口路径已停表，双保险）
+            return;
+        }
+        stepScroll(scrollPressedBtn_);  // 再步进一格（到边界自然钳制）
+        const TabStripGeometry g = geometry();
+        const bool atEdge =
+            (scrollPressedBtn_ == TabScrollButton::Left && scrollOffset_ <= 0) ||
+            (scrollPressedBtn_ == TabScrollButton::Right && scrollOffset_ >= g.maxScroll);
+        if (atEdge) {
+            killScrollRepeatTimer();  // 到边界停表（保持按下态，松手收口）
+        } else {
+            armScrollRepeatTimer(tab_metrics::ScrollRepeatMs);  // 重设 60ms 节拍
+        }
         return;
     }
     if (timerId != kTipTimerId) {
@@ -857,6 +991,7 @@ void TabStrip::beginDrag() {
         SetCapture(hwnd_);
     }
     hoverIndex_ = -1;  // 悬停高亮让位给抓起描边
+    hoverScrollBtn_ = TabScrollButton::None;
     hideTooltip();
     armDragAnimTimer();
     invalidateArea();
@@ -977,12 +1112,60 @@ void TabStrip::killDragAnimTimer() {
     dragAnimArmed_ = false;
 }
 
+// ---------------------------------------------------------------------------
+// 滚动按钮（Chrome 式左右切换；显隐/几何见 geometry，交互状态机收口见各路径注释）
+// ---------------------------------------------------------------------------
+
+void TabStrip::stepScroll(TabScrollButton btn) {
+    const TabStripGeometry g = geometry();
+    if (!g.overflow) {
+        return;  // 未溢出无滚动（防御：按钮仅在溢出时显示）
+    }
+    const int step = Scale(tab_metrics::WheelStep, WindowDpi(hwnd_));  // 与 onMouseWheel 同口径
+    const int dir = btn == TabScrollButton::Left ? -1 : 1;
+    const int clamped = std::clamp(scrollOffset_ + dir * step, 0, g.maxScroll);
+    if (clamped != scrollOffset_) {
+        scrollOffset_ = clamped;
+        invalidateArea();
+    }
+}
+
+void TabStrip::armScrollRepeatTimer(UINT intervalMs) {
+    if (hwnd_) {
+        // SetTimer 同 id 重设即刷新周期（300ms 首延 → 60ms 节拍切换走同一入口）
+        SetTimer(hwnd_, kScrollRepeatTimerId, intervalMs, nullptr);
+        scrollRepeatArmed_ = true;
+    } else {
+        scrollRepeatArmed_ = false;  // 无宿主窗口（单测/合成驱动）：按下态直驱即可
+    }
+}
+
+void TabStrip::killScrollRepeatTimer() {
+    if (scrollRepeatArmed_ && hwnd_) {
+        KillTimer(hwnd_, kScrollRepeatTimerId);  // 仅杀自己持有的节拍（防误伤）
+    }
+    scrollRepeatArmed_ = false;
+}
+
+void TabStrip::endScrollPress() {
+    killScrollRepeatTimer();
+    scrollBtnPressed_ = false;
+    scrollPressedBtn_ = TabScrollButton::None;
+    // 先清态再释放捕获：ReleaseCapture 同步派发 WM_CAPTURECHANGED → onCaptureChanged
+    // 重入时按下态已复位（重入分支 no-op，不会二次收口）
+    if (hwnd_ && ::GetCapture() == hwnd_) {
+        ReleaseCapture();  // 仅释放自己持有的捕获（防误伤他组件捕获）
+    }
+    invalidateArea();  // 按下高亮消失
+}
+
 void TabStrip::resetPressAndDragState() {
-    if (!dragging_ && pressIndex_ < 0) {
-        return;
+    if (!dragging_ && pressIndex_ < 0 && !scrollBtnPressed_) {
+        return;  // 无拖拽/按下/连发态：保持既有「无操作」短路
     }
     const bool wasDragging = dragging_;
     clearDragState();
+    endScrollPress();  // 连发收口（无按下态时内部各步均为安全 no-op）
     if (wasDragging && hwnd_ && ::GetCapture() == hwnd_) {
         ReleaseCapture();
     }
@@ -1251,6 +1434,55 @@ void TabStrip::paint(HDC dc) {
 
     SelectObject(dc, oldFont);
     RestoreDC(dc, -1);
+
+    // —— 滚动按钮（RestoreDC 之后：在 Tab 视图裁剪之外落笔，不被裁剪）——
+    paintScrollButtons(dc, g, pal, dpi);
+}
+
+void TabStrip::paintScrollButtons(HDC dc, const TabStripGeometry& g,
+                                  const ThemePalette& pal, UINT dpi) const {
+    if (IsRectEmpty(&g.scrollLeftBtn) && IsRectEmpty(&g.scrollRightBtn)) {
+        return;  // 不显示（空矩形）：不画——未溢出路径绘制零变化
+    }
+    const int radius = Scale(tab_metrics::HoverRadius, dpi);
+    // 悬停/按下高亮：与 Tab 悬停同款半透明预合成色（透明底透出 titleBarBackground）
+    const COLORREF highlight = ToColorRef(BlendOver(pal.titleBarBackground, pal.hover));
+    const int armHalf = Scale(5, dpi);  // ‹ › 折线臂半高（字形约 6×10 逻辑像素）
+    const int apexDx = Scale(1, dpi);   // 折线顶点距按钮中心的横向偏移（指向滚动方向）
+    const int backDx = Scale(3, dpi);   // 折线开口端距中心的横向偏移
+    const auto drawOne = [&](const RECT& r, TabScrollButton which, bool enabled) {
+        if (IsRectEmpty(&r)) {
+            return;
+        }
+        // 高亮仅在启用态：置灰箭头（已在边界）对悬停/按下无响应——与点击 no-op
+        // 一致（Chrome 式惯例：禁用箭头不亮，避免误导为可点击）
+        const bool lit = enabled && ((hoverScrollBtn_ == which) ||
+                                     (scrollBtnPressed_ && scrollPressedBtn_ == which));
+        if (lit) {
+            HBRUSH brush = CreateSolidBrush(highlight);
+            HGDIOBJ oldBrush = SelectObject(dc, brush);
+            HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+            RoundRect(dc, r.left, r.top, r.right - 1, r.bottom - 1, radius * 2, radius * 2);
+            SelectObject(dc, oldPen);
+            SelectObject(dc, oldBrush);
+            DeleteObject(brush);
+        }
+        // 字形 ‹ › 两段 GDI 折线：启用 textSecondary、禁用 textDisabled；线宽
+        // 2→1px（经 Scale 随 DPI）为禁用态形状线索（DEC-003，非仅颜色）
+        const int cx = (static_cast<int>(r.left) + static_cast<int>(r.right)) / 2;
+        const int cy = (static_cast<int>(r.top) + static_cast<int>(r.bottom)) / 2;
+        const int dir = which == TabScrollButton::Left ? -1 : 1;
+        HPEN pen = CreatePen(PS_SOLID, Scale(enabled ? 2 : 1, dpi),
+                             ToColorRef(enabled ? pal.textSecondary : pal.textDisabled));
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        MoveToEx(dc, cx - dir * backDx, cy - armHalf, nullptr);
+        LineTo(dc, cx + dir * apexDx, cy);
+        LineTo(dc, cx - dir * backDx, cy + armHalf);
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+    };
+    drawOne(g.scrollLeftBtn, TabScrollButton::Left, g.scrollLeftEnabled);
+    drawOne(g.scrollRightBtn, TabScrollButton::Right, g.scrollRightEnabled);
 }
 
 void TabStrip::markDirtyAndInvalidate() {
