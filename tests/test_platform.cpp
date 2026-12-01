@@ -7,6 +7,9 @@
 //   坏帧拒绝（截断/数量溢出/尾部余量/超限/魔数不符）；
 // - 降级函数（注入）：SelectPrimaryWindow 域标签匹配（首命中/无匹配/空候选/
 //   空 reader）；TryForwardToPrimary 真实调用无在域窗口 → 降级 false（D1 契约）；
+// - 前台权限转交（P4 收口，注入授权器）：TryForwardToPrimary 命中隐藏在域窗口时
+//   授权先于 WM_COPYDATA 发送、目标正确；授权失败 / 空授权器不阻断转发；
+//   GrantForegroundActivation 空 HWND / 无效窗口边界 → false；
 // - 位置参数归一：相对 → 绝对（当前目录基准）、绝对/空不变；
 // - shell 集成（注入配置，全程不碰真实键：HKCU 下随机 qcnote-selftest-<sfx>
 //   子树，RAII 清理）：register → 注册表值精确断言（命令串/图标/显示文本）、
@@ -276,6 +279,130 @@ TEST_CASE("转发降级：无在域窗口时 TryForwardToPrimary 返回 false（
     const auto elapsed = GetTickCount64() - started;
     REQUIRE(elapsed >= 900);   // 覆盖就绪重试窗口（慢启动竞态兜底）
     REQUIRE(elapsed <= 10000); // 但有界（CI 慢机余量）
+}
+
+// ---------------------------------------------------------------------------
+// 转发前台权限转交（P4 收口）：授权时序 + 失败不阻断（注入授权器，零前台副作用）
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// 转发目标夹具状态：WM_COPYDATA 收到合法帧时采样「授权器是否已被调用」并应答
+/// TRUE（= 首实例 WM_COPYDATA 处理语义：立即返回 TRUE）
+struct ForwardTarget {
+    HWND hwnd = nullptr;
+    ULONG_PTR tag = 0;
+    int grantCalls = 0;
+    HWND grantTarget = nullptr;
+    bool framesReceived = false;
+    bool grantCalledAtReceive = false;  // 最近一帧到达时 grantCalls > 0
+};
+
+LRESULT CALLBACK ForwardTargetProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<ForwardTarget*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        state = static_cast<ForwardTarget*>(
+            reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+    }
+    if (msg == WM_COPYDATA && state != nullptr &&
+        IsForwardPayload(reinterpret_cast<const COPYDATASTRUCT*>(lParam))) {
+        state->framesReceived = true;
+        state->grantCalledAtReceive = state->grantCalls > 0;
+        return TRUE;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+/// RAII：窗口类（进程唯一名）+ 隐藏顶层窗口（零可见元素；EnumWindows 不过滤
+/// 可见性，仍可被转发命中）+ 域标签属性；析构逆序释放
+class ForwardTargetFixture {
+public:
+    ForwardTargetFixture() {
+        className_ = L"QcnoteSelftestForwardTarget-" + std::to_wstring(GetCurrentProcessId());
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = ForwardTargetProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = className_.c_str();
+        atom_ = RegisterClassExW(&wc);
+        if (atom_ == 0) return;
+        state_.tag = DomainTag(L"Q:\\qcnote-selftest-forward-target-" +
+                               std::to_wstring(GetTickCount64()));
+        state_.hwnd = CreateWindowExW(0, className_.c_str(), L"", WS_POPUP, 0, 0, 0, 0,
+                                      nullptr, nullptr, wc.hInstance, &state_);
+        if (state_.hwnd) {
+            SetPropW(state_.hwnd, kDomainWindowProp, reinterpret_cast<HANDLE>(state_.tag));
+        }
+    }
+    ~ForwardTargetFixture() {
+        if (state_.hwnd) DestroyWindow(state_.hwnd);
+        if (atom_ != 0) UnregisterClassW(className_.c_str(), GetModuleHandleW(nullptr));
+    }
+    ForwardTargetFixture(const ForwardTargetFixture&) = delete;
+    ForwardTargetFixture& operator=(const ForwardTargetFixture&) = delete;
+
+    bool ready() const { return state_.hwnd != nullptr; }
+    HWND hwnd() const { return state_.hwnd; }
+    ULONG_PTR tag() const { return state_.tag; }
+    const wchar_t* className() const { return className_.c_str(); }
+    ForwardTarget& state() { return state_; }
+
+private:
+    std::wstring className_;
+    ATOM atom_ = 0;
+    ForwardTarget state_;
+};
+
+}  // namespace
+
+TEST_CASE("转发前台权限转交：授权先于发送 / 目标正确 / 授权失败与空授权器不阻断",
+          "[platform][si]") {
+    ForwardTargetFixture target;
+    REQUIRE(target.ready());
+
+    SECTION("授权在发送前被调用一次，目标 = 首实例主窗口") {
+        // 授权器 = 记录型 fake（不触发真实 AllowSetForegroundWindow）
+        const auto recordingGrant = [&target](HWND hwnd) {
+            ++target.state().grantCalls;
+            target.state().grantTarget = hwnd;
+            return true;
+        };
+        REQUIRE(TryForwardToPrimary({L"D:\\some file.txt"}, target.tag(),
+                                    target.className(), recordingGrant));
+        REQUIRE(target.state().framesReceived);
+        REQUIRE(target.state().grantCalls == 1);
+        REQUIRE(target.state().grantTarget == target.hwnd());
+        REQUIRE(target.state().grantCalledAtReceive);  // 对端收到帧时授权已先行
+    }
+
+    SECTION("授权失败（无前台权限的调用方）不阻断转发") {
+        int calls = 0;
+        const auto failingGrant = [&calls](HWND) {
+            ++calls;
+            return false;
+        };
+        REQUIRE(TryForwardToPrimary({L"D:\\some file.txt"}, target.tag(),
+                                    target.className(), failingGrant));
+        REQUIRE(calls == 1);
+        REQUIRE(target.state().framesReceived);
+    }
+
+    SECTION("空授权器：不调用、不崩溃，空列表仅激活帧照常送达") {
+        REQUIRE(TryForwardToPrimary({}, target.tag(), target.className(), nullptr));
+        REQUIRE(target.state().framesReceived);
+        REQUIRE(target.state().grantCalls == 0);
+        REQUIRE_FALSE(target.state().grantCalledAtReceive);
+    }
+}
+
+TEST_CASE("前台权限转交：空 HWND / 无效窗口（取不到 PID）→ false 且不触发授权",
+          "[platform][si]") {
+    // 两分支均在 AllowSetForegroundWindow 之前返回（零前台副作用）；无效 HWND 由
+    // user32 句柄校验失败返回 0（不崩溃）
+    REQUIRE_FALSE(GrantForegroundActivation(nullptr));
+    const HWND invalid = reinterpret_cast<HWND>(static_cast<INT_PTR>(1));
+    REQUIRE_FALSE(GrantForegroundActivation(invalid));
 }
 
 // ---------------------------------------------------------------------------

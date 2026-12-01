@@ -12,6 +12,11 @@
 //   消息，立即返回 TRUE 解除对端阻塞）→ 消息循环消化时经「打开文件」语义打开
 //   （去重激活已有标签、失败弹错误框，非会话恢复的静默跳过）→ 前置主窗口
 //   （最小化先还原；旧版 requestActivate 语义）。
+// - 前台权限转交（P4 收口）：首实例是后台进程，直接 SetForegroundWindow 被系统
+//   拒绝（仅任务栏闪烁，窗口留在后面）。二次实例由前台进程（资源管理器）启动而
+//   持有前台权限，发送 WM_COPYDATA 前经 AllowSetForegroundWindow 转交给首实例
+//   （GrantForegroundActivation）；按系统约定被授权进程的权限保持到下一次用户
+//   输入，覆盖首实例延后消化与 UiLocked 重试路径。授权失败不致命（退化为闪烁）。
 //
 // 域标签（窗口属性）机制：主实例在主窗口挂 SetProp 域标签；转发方枚举候选
 // 窗口后按域匹配。目的：同机多域并存时（--userdir 测试隔离域 vs 真实实例的
@@ -81,12 +86,22 @@ HWND SelectPrimaryWindow(const std::vector<HWND>& candidates, ULONG_PTR domainTa
 std::filesystem::path AbsolutizeForOpen(const std::filesystem::path& path);
 
 // —— 进程级流程（main 接线）——
-/// 二次启动转发：枚举（含 ~1s 首实例窗口就绪重试，覆盖慢启动竞态）→
-/// SendMessageTimeout（5s，SMTO_ABORTIFHUNG）发 WM_COPYDATA。
+/// 转发前向首实例转交前台激活权限（AllowSetForegroundWindow，目标窗口所属进程）。
+/// 调用方自身须持有前台权限（典型：被资源管理器启动的二次实例——「被前台进程
+/// 启动」满足系统放行条件），否则调用失败 → false，调用方忽略即可（首实例退化
+/// 为任务栏闪烁，即修复前行为）。被授权进程的权限保持到下一次用户输入。
+/// @return AllowSetForegroundWindow 的返回值；target 为空 / 取不到 PID → false
+bool GrantForegroundActivation(HWND target);
+
+/// 二次启动转发：枚举（含 ~1s 首实例窗口就绪重试，覆盖慢启动竞态）→ 转交前台
+/// 激活权限（失败不致命）→ SendMessageTimeout（5s，SMTO_ABORTIFHUNG）发 WM_COPYDATA。
+/// grant 注入：生产 = GrantForegroundActivation，测试 = 记录型 fake（不触发真实
+/// 授权；授权时序与「失败不阻断」契约可在无前台副作用下断言）
 /// @return true = 转发成功（调用方应立即以退出码 0 结束）；
 ///         false = 窗口枚举不到 / 发送失败（降级独立启动，D1 不阻断）
 bool TryForwardToPrimary(const std::vector<std::filesystem::path>& paths,
-                         ULONG_PTR domainTag, const wchar_t* windowClass);
+                         ULONG_PTR domainTag, const wchar_t* windowClass,
+                         const std::function<bool(HWND)>& grant = GrantForegroundActivation);
 
 /// 主实例：在主窗口挂域标签（转发方匹配依据；窗口销毁时系统自动回收属性）
 void AttachDomainTag(HWND mainWindow, ULONG_PTR domainTag);

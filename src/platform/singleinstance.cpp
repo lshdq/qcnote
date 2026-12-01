@@ -147,8 +147,16 @@ std::filesystem::path AbsolutizeForOpen(const std::filesystem::path& path) {
     return absolute;
 }
 
+bool GrantForegroundActivation(HWND target) {
+    if (!target) return false;
+    DWORD pid = 0;  // 失败时系统置 0
+    if (GetWindowThreadProcessId(target, &pid) == 0 || pid == 0) return false;
+    return AllowSetForegroundWindow(pid) != FALSE;
+}
+
 bool TryForwardToPrimary(const std::vector<std::filesystem::path>& paths,
-                         ULONG_PTR domainTag, const wchar_t* windowClass) {
+                         ULONG_PTR domainTag, const wchar_t* windowClass,
+                         const std::function<bool(HWND)>& grant) {
     // 窗口枚举（带就绪重试）：互斥量存在但主窗口未建（首实例慢启动竞态）时，
     // 在 ~1s 窗口内轮询；超时无窗口 → 降级
     HWND target = nullptr;
@@ -163,6 +171,11 @@ bool TryForwardToPrimary(const std::vector<std::filesystem::path>& paths,
         Sleep(kWindowReadyPollMs);
     }
     if (!target) return false;
+
+    // 前台权限转交（失败不致命）：本进程若持有前台权限（被资源管理器启动），把
+    // 权限授予首实例进程，使其延后消化路径里的 SetForegroundWindow 能真正前置；
+    // 本进程无权限时授权失败 → 首实例退化为任务栏闪烁（即修复前行为），转发照常
+    if (grant) grant(target);
 
     // WM_COPYDATA（同步）：首实例 WM_COPYDATA 处理内只入队 + 投递消息并立即返回
     // TRUE，实际打开在消息循环消化——本调用快速返回，不会等文件打开
