@@ -6,9 +6,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
+#include <windows.h>
+#include <commctrl.h>  // TTM_GETTEXT/TOOLINFO（tooltip 链路）
 
 #include "ui/dialog.h"
-#include "ui/dropdownlist.h"
 #include "ui/fontdialog.h"
 #include "ui/numberingdialog.h"
 #include "ui/searchdialog.h"
@@ -1637,187 +1638,21 @@ TEST_CASE("NumberingDialog 双主题：EDIT 换肤色取自 CurrentPalette、双
 }
 
 // ---------------------------------------------------------------------------
-// 编辑区字体与字号设置（子任务 B）：DropdownList 下拉列表组件（TC-020~026）
-// 与 FontDialog 字体对话框（TC-030~047）。
+// 编辑区字体与字号设置（子任务 B）：FontDialog 字体对话框（TC-030~047 改写、
+// TC-110~123 新增）——字体/大小两行为原生 COMBOBOX，下拉窗口/输入定位/点击/
+// 滚动/鼠标捕获全部由系统接管，对话框只处理流转键与预览联动。
 //
 // 防扰与驱动方式对齐 NumberingDialog 用例段：复用同 TU 的离屏宿主
 // NumberingHost（-32000 + WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW，不抢前台）、
 // onOpened 注入驱动、SendMessageW 同步、onOpened 末尾必关闭对话框（Enter/
-// Esc，模态循环直接过站返回，不派发真实输入）。枚举类用例只断言结构性质
-//（非空/升序/无重复/无 '@'/含 Consolas），不断言机器相关的其他字体。
+// Esc，模态循环直接过站返回，不派发真实输入）。键入定位用 WM_CHAR 逐字符
+// 投递（用户键入路径，触发 CBN_EDITCHANGE → 首键入自动展开；WM_SETTEXT 为
+// 程序性写入，不触发）。展开的下拉为系统顶层弹出窗口，跟随对话框位于离屏
+// 坐标，不置前台、不抢焦点。枚举类用例只断言结构性质（非空/升序/无重复/
+// 无 '@'/含 Consolas），不断言机器相关的其他字体。
 // ---------------------------------------------------------------------------
 
-// —— DropdownList 滚动数学纯函数（TC-020/021/022/023）——
-
-TEST_CASE("DropdownList 纯函数：偏移钳制与可见行数（TC-020/022）", "[ui][dropdownlist]") {
-    // ClampScrollOffset：负值/超界钳到 [0, n-visible]
-    CHECK(ClampScrollOffset(0, 5, 20) == 0);
-    CHECK(ClampScrollOffset(-5, 5, 20) == 0);
-    CHECK(ClampScrollOffset(100, 5, 20) == 15);
-    CHECK(ClampScrollOffset(3, 5, 3) == 0);  // 项数 ≤ 可见行：偏移恒 0
-    // 空列表 / 可见行 0：安全返回 0，不越界、不除零
-    CHECK(ClampScrollOffset(4, 0, 0) == 0);
-    CHECK(ClampScrollOffset(4, 0, 10) == 0);
-    CHECK(ClampScrollOffset(-1, 3, 0) == 0);
-    CHECK(ClampScrollOffset(-1, -1, 5) == 0);
-    // ComputeVisibleRows：正常 = min(maxRows, avail/itemHeight)
-    CHECK(ComputeVisibleRows(26, 260, 10) == 10);
-    CHECK(ComputeVisibleRows(26, 130, 10) == 5);
-    CHECK(ComputeVisibleRows(26, 129, 10) == 4);  // 整除向下取整
-    // 任一非正 → 0（含不足一行）
-    CHECK(ComputeVisibleRows(0, 260, 10) == 0);
-    CHECK(ComputeVisibleRows(26, 0, 10) == 0);
-    CHECK(ComputeVisibleRows(26, 260, 0) == 0);
-    CHECK(ComputeVisibleRows(-26, 260, 10) == 0);
-    CHECK(ComputeVisibleRows(26, 25, 10) == 0);
-}
-
-TEST_CASE("DropdownList 纯函数：EnsureRowVisible 滚入可视区（TC-021）", "[ui][dropdownlist]") {
-    // 已在可视区内：offset 原样
-    CHECK(EnsureRowVisible(2, 5, 20, 4) == 2);
-    CHECK(EnsureRowVisible(2, 5, 20, 2 + 5 - 1) == 2);  // 可视区末行
-    // 向下越界：index - visibleRows + 1（使该项落在可视区末行）
-    CHECK(EnsureRowVisible(0, 5, 20, 6) == 2);
-    CHECK(EnsureRowVisible(1, 5, 20, 8) == 4);
-    // 向下越界且受最大偏移钳制（n-visible）
-    CHECK(EnsureRowVisible(2, 5, 20, 19) == 15);
-    // 向上越界：index
-    CHECK(EnsureRowVisible(6, 5, 20, 1) == 1);
-    CHECK(EnsureRowVisible(0, 5, 20, 0) == 0);
-    // 空列表 / 可见行 0：返回 0
-    CHECK(EnsureRowVisible(0, 5, 0, 3) == 0);
-    CHECK(EnsureRowVisible(0, 0, 10, 3) == 0);
-    CHECK(EnsureRowVisible(3, -2, 10, 3) == 0);
-}
-
-TEST_CASE("DropdownList 纯函数：DPI 换算线性（TC-023）", "[ui][dropdownlist]") {
-    // 行高按 Scale 换算（96 → 26，192 → 52，MulDiv 就近舍入）
-    CHECK(Scale(dropdownlist_metrics::RowHeight, 96) == 26);
-    CHECK(Scale(dropdownlist_metrics::RowHeight, 192) == 52);
-    CHECK(Scale(dropdownlist_metrics::RowHeight, 144) == 39);
-    // 可见行数随可用高度/行高等比缩放（200% 下高度翻倍 → 行数不变）
-    CHECK(ComputeVisibleRows(Scale(dropdownlist_metrics::RowHeight, 96), 400, 10) == 10);
-    CHECK(ComputeVisibleRows(Scale(dropdownlist_metrics::RowHeight, 192), 800, 10) == 10);
-    CHECK(ComputeVisibleRows(Scale(dropdownlist_metrics::RowHeight, 192), 400, 10) == 7);
-    CHECK(ComputeVisibleRows(Scale(dropdownlist_metrics::RowHeight, 144), 400, 10) == 10);
-}
-
-// —— DropdownList 状态机（真实宿主窗口；TC-024/025/026）——
-
-namespace {
-
-// 按当前窗口 DPI 推导列表可见行数（与 DropdownList::layout 同一纯函数链，
-// 断言不依赖测试进程 DPI）
-int VisibleRowsFor(const DropdownList& list, int clientHeightPx) {
-    const UINT dpi = WindowDpi(list.hwndForTest());
-    return ComputeVisibleRows(Scale(dropdownlist_metrics::RowHeight, dpi), clientHeightPx,
-                              dropdownlist_metrics::MaxVisibleRows);
-}
-
-}  // namespace
-
-TEST_CASE("DropdownList 状态机：setItems/setSelected 钳制与滚入（TC-024）",
-          "[ui][dropdownlist]") {
-    NumberingHost host;
-    REQUIRE(host.hwnd != nullptr);
-    DropdownList list;
-    REQUIRE(list.create(host.hwnd));
-    std::vector<std::wstring> items;
-    for (int i = 0; i < 8; ++i) items.push_back(L"item " + std::to_wstring(i));
-    list.setItems(std::move(items));
-    CHECK(list.itemCount() == 8);
-    CHECK(list.selected() == 0);  // setItems 重置：选中首项、偏移 0
-    CHECK(list.scrollOffset() == 0);
-    list.show(RECT{0, 0, 200, 260});
-    CHECK(list.visible());
-    const int rows = VisibleRowsFor(list, 260);
-    REQUIRE(rows >= 8);  // 前置：8 项全可见（滚动偏移恒 0）
-    list.setSelected(6);
-    CHECK(list.selected() == 6);
-    CHECK(list.scrollOffset() == EnsureRowVisible(0, rows, 8, 6));
-    CHECK(list.scrollOffset() == 0);
-    // 越界钳制
-    list.setSelected(100);
-    CHECK(list.selected() == 7);
-    list.setSelected(-3);
-    CHECK(list.selected() == 0);
-    // itemAt：越界空串
-    CHECK(list.itemAt(0) == L"item 0");
-    CHECK(list.itemAt(8).empty());
-    CHECK(list.itemAt(-1).empty());
-    list.hide();
-}
-
-TEST_CASE("DropdownList 状态机：moveSelection/pageMove/Home/End 钳制滚入（TC-025）",
-          "[ui][dropdownlist]") {
-    NumberingHost host;
-    REQUIRE(host.hwnd != nullptr);
-    DropdownList list;
-    REQUIRE(list.create(host.hwnd));
-    std::vector<std::wstring> items;
-    for (int i = 0; i < 25; ++i) items.push_back(L"i" + std::to_wstring(i));
-    list.setItems(std::move(items));
-    list.show(RECT{0, 0, 200, 260});
-    const int rows = VisibleRowsFor(list, 260);
-    REQUIRE(rows >= 1);
-    // Home → 首项，偏移 0
-    list.moveToEnd(true);
-    CHECK(list.selected() == 0);
-    CHECK(list.scrollOffset() == 0);
-    // moveSelection 上越界钳到首项
-    list.moveSelection(-5);
-    CHECK(list.selected() == 0);
-    // End → 末项并滚入（偏移 = 最大值 n - rows）
-    list.moveToEnd(false);
-    CHECK(list.selected() == 24);
-    CHECK(list.scrollOffset() == EnsureRowVisible(0, rows, 25, 24));
-    CHECK(list.scrollOffset() == 25 - rows);
-    // moveSelection 下越界钳到末项
-    list.moveSelection(5);
-    CHECK(list.selected() == 24);
-    // pageMove 翻页与钳制
-    list.moveToEnd(true);
-    list.pageMove(1);
-    CHECK(list.selected() == std::min(24, rows));
-    CHECK(list.scrollOffset() == EnsureRowVisible(0, rows, 25, std::min(24, rows)));
-    list.moveToEnd(false);
-    list.pageMove(1);
-    CHECK(list.selected() == 24);  // 末项再下翻仍末项
-    list.pageMove(-1);
-    CHECK(list.selected() == 24 - rows);
-    list.hide();
-}
-
-TEST_CASE("DropdownList 状态机：show/hide 与鼠标捕获收口（TC-026）",
-          "[ui][dropdownlist]") {
-    NumberingHost host;
-    REQUIRE(host.hwnd != nullptr);
-    DropdownList list;
-    REQUIRE(list.create(host.hwnd));
-    list.setItems({L"a", L"b", L"c"});
-    CHECK_FALSE(list.visible());
-    list.show(RECT{10, 10, 210, 200});
-    CHECK(list.visible());
-    // 按下行进入捕获态（系统直接投递路径），抬起回调单击项并释放捕获
-    const UINT dpi = WindowDpi(list.hwndForTest());
-    const int rowH = Scale(dropdownlist_metrics::RowHeight, dpi);
-    const LPARAM click = MAKELPARAM(60, rowH / 2 + 2);  // 第 1 行
-    int clicked = -1;
-    list.onItemClicked = [&](int idx) { clicked = idx; };
-    SendMessageW(list.hwndForTest(), WM_LBUTTONDOWN, MK_LBUTTON, click);
-    CHECK(GetCapture() == list.hwndForTest());
-    SendMessageW(list.hwndForTest(), WM_LBUTTONUP, 0, click);
-    CHECK(clicked == 0);
-    CHECK(GetCapture() == nullptr);
-    // 再次按下保持捕获，hide() 收口不残留捕获
-    SendMessageW(list.hwndForTest(), WM_LBUTTONDOWN, MK_LBUTTON, click);
-    CHECK(GetCapture() == list.hwndForTest());
-    list.hide();
-    CHECK_FALSE(list.visible());
-    CHECK(GetCapture() == nullptr);
-}
-
-// —— 字体枚举 / 校验纯函数（TC-030/031/032/033）——
+// —— 字体枚举 / 校验纯函数（TC-030/031/032/033；与组合框改造无关，保持不变）——
 
 TEST_CASE("EnumerateFontFamilies：非空、升序、无重复、无 '@'、含 Consolas（TC-030）",
           "[ui][fontdialog]") {
@@ -1894,38 +1729,123 @@ TEST_CASE("ParseFontSize 非法输入：错误文本统一且不写 out（TC-033
     fail(L"99999999999999999999");  // 超长溢出路径（提前截断）
 }
 
-// —— 字体对话框模态集成（TC-034~047）——
+// —— 字体对话框模态集成（TC-034~047 原生组合框语义改写；TC-110~123 新增）——
 
-TEST_CASE("FontDialog showModal 预填当前字体/大小（TC-034）", "[ui][fontdialog]") {
+namespace {
+
+// 模拟用户键入：向内嵌编辑框投递 WM_CHAR（组合框经 CBN_EDITCHANGE 视为用户
+// 键入路径：预览联动 + 首键入自动展开；WM_SETTEXT 为程序性写入不触发）
+void TypeChar(HWND edit, wchar_t ch) {
+    SendMessageW(edit, WM_CHAR, static_cast<WPARAM>(ch), 0);
+}
+
+// 组合框是否处于展开态（CB_GETDROPPEDSTATE，跨进程可用的展开判定同口径）
+bool Dropped(HWND combo) {
+    return combo && SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) != 0;
+}
+
+// 展开中的系统下拉列表窗口：线程内当前可见的唯一 ComboLBox（本机实测无
+// owner、非组合框子窗口，互斥展开 → 按可见性归属，口径同生产
+// FindComboListWindow 注释）
+HWND DroppedListWindow() {
+    HWND found = nullptr;
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* out = reinterpret_cast<HWND*>(lp);
+        wchar_t cls[32] = {};
+        if (GetClassNameW(hwnd, cls, 32) && lstrcmpW(cls, L"ComboLBox") == 0 &&
+            IsWindowVisible(hwnd)) {
+            *out = hwnd;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+
+// Shift+Tab 驱动：SetKeyboardState 置 VK_SHIFT 按下态（同线程 GetKeyState
+// 可见），投递后恢复；SendMessage 不改真实键盘状态，需显式注入
+void SendShiftTab(HWND edit) {
+    BYTE keys[256] = {};
+    GetKeyboardState(keys);
+    const BYTE prev = keys[VK_SHIFT];
+    keys[VK_SHIFT] = 0x80;
+    SetKeyboardState(keys);
+    SendMessageW(edit, WM_KEYDOWN, VK_TAB, 0);
+    keys[VK_SHIFT] = prev;
+    SetKeyboardState(keys);
+}
+
+}  // namespace
+
+TEST_CASE("FontDialog 原生组合框预填：结构/项数/编辑区高度/未展开（TC-034/TC-110）",
+          "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
     FontDialog dlg;
+    const int total = static_cast<int>(EnumerateFontFamilies().size());
+    REQUIRE(total > 1);
     dlg.onOpened = [&]() {
         CHECK(dlg.active());
-        CHECK(dlg.dialogWindowForTest() != nullptr);
-        CHECK(dlg.fontEditForTest() != nullptr);
-        CHECK(dlg.sizeEditForTest() != nullptr);
+        const HWND hwnd = dlg.dialogWindowForTest();
+        const HWND fontCombo = dlg.fontComboForTest();
+        const HWND sizeCombo = dlg.sizeComboForTest();
+        REQUIRE(fontCombo != nullptr);
+        REQUIRE(sizeCombo != nullptr);
+        // 控件契约：类 COMBOBOX（系统注册名 "ComboBox"，比较不区分大小写——
+        // e2e FindWindow 定位同样不区分大小写）、ID 100/101、对话框直接子窗口
+        wchar_t cls[64] = {};
+        REQUIRE(GetClassNameW(fontCombo, cls, 64) > 0);
+        CHECK(_wcsicmp(cls, L"COMBOBOX") == 0);
+        CHECK(GetDlgCtrlID(fontCombo) == 100);
+        CHECK(GetDlgCtrlID(sizeCombo) == 101);
+        CHECK(GetParent(fontCombo) == hwnd);
+        CHECK(GetParent(sizeCombo) == hwnd);
+        // 内嵌编辑框（e2e 驱动入口）：存在、属组合框、预填文本
+        REQUIRE(dlg.fontEditForTest() != nullptr);
+        REQUIRE(dlg.sizeEditForTest() != nullptr);
+        CHECK(GetParent(dlg.fontEditForTest()) == fontCombo);
         CHECK(EditText(dlg.fontEditForTest()) == L"Consolas");
         CHECK(EditText(dlg.sizeEditForTest()) == L"11");
         CHECK(dlg.statusTextForTest().empty());
-        CHECK_FALSE(dlg.listVisibleForTest());  // 程序性预填不展开列表
-        SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+        // 程序性预填不触发展开（enChangeGuard_ 抑制，TC-113 前置口径）
+        CHECK_FALSE(dlg.listVisibleForTest());
+        CHECK_FALSE(Dropped(fontCombo));
+        CHECK_FALSE(Dropped(sizeCombo));
+        // 项数 = 枚举族数 / 16 预设档位
+        CHECK(SendMessageW(fontCombo, CB_GETCOUNT, 0, 0) == total);
+        CHECK(SendMessageW(sizeCombo, CB_GETCOUNT, 0, 0) == 16);
+        CHECK(dlg.listItemCountForTest() == -1);  // 未展开：无展开中列表可查
+        // 内嵌编辑框高度 = 编辑区行高 Scale(28)（随 DPI；行高经 CB_SETITEMHEIGHT
+        // 设置后系统按值生成编辑框——原生实测；组合框另以 CB_GETITEMHEIGHT 回读
+        // 同值，列表行高同口径）
+        const UINT dpi = WindowDpi(fontCombo);
+        RECT er{};
+        GetWindowRect(dlg.fontEditForTest(), &er);
+        CHECK((er.bottom - er.top) == Scale(fontdialog_metrics::EditHeight, dpi));
+        CHECK(static_cast<int>(SendMessageW(fontCombo, CB_GETITEMHEIGHT,
+                                            static_cast<WPARAM>(-1), 0)) ==
+              Scale(fontdialog_metrics::EditHeight, dpi));
+        CHECK(static_cast<int>(SendMessageW(fontCombo, CB_GETITEMHEIGHT, 0, 0)) ==
+              Scale(fontdialog_metrics::DropdownRowHeight, dpi));
+        SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
     };
     FontSelection sel{L"Consolas", 11};
     CHECK_FALSE(dlg.showModal(host.hwnd, sel));
     CHECK(sel == FontSelection{L"Consolas", 11});  // Esc：参数原样不写回
     CHECK_FALSE(dlg.active());
-    CHECK(dlg.dialogWindowForTest() == nullptr);  // 关闭后句柄清理
+    CHECK(dlg.dialogWindowForTest() == nullptr);   // 关闭后句柄清理
+    CHECK(dlg.fontComboForTest() == nullptr);
+    CHECK(dlg.fontEditForTest() == nullptr);
 }
 
-TEST_CASE("FontDialog 合法输入确定写回（族名归一枚举拼写）（TC-035）", "[ui][fontdialog]") {
+TEST_CASE("FontDialog 原生组合框合法输入确定写回（族名归一枚举拼写）（TC-035）",
+          "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
     FontDialog dlg;
     dlg.onOpened = [&]() {
-        SetWindowTextW(dlg.fontEditForTest(), L"consolas");  // 小写输入
-        // EN_CHANGE 触发过滤展开；Esc 仅收起列表（输入保留）
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+        // 程序性 WM_SETTEXT（小写输入）：不触发键入自动展开，确定时校验归一
+        SetWindowTextW(dlg.fontEditForTest(), L"consolas");
         CHECK_FALSE(dlg.listVisibleForTest());
         SetWindowTextW(dlg.sizeEditForTest(), L"14");
         SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_RETURN, 0);  // 确定
@@ -1938,17 +1858,15 @@ TEST_CASE("FontDialog 合法输入确定写回（族名归一枚举拼写）（T
     CHECK_FALSE(dlg.active());
 }
 
-TEST_CASE("FontDialog Esc 取消不写回（TC-036）", "[ui][fontdialog]") {
+TEST_CASE("FontDialog 原生组合框 Esc 取消不写回（TC-036）", "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
     FontDialog dlg;
     dlg.onOpened = [&]() {
         SetWindowTextW(dlg.fontEditForTest(), L"微软雅黑");
         SetWindowTextW(dlg.sizeEditForTest(), L"20");
-        // Esc 两连发（焦点在字体框）：先收起可能展开的过滤列表、再取消
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
-        CHECK_FALSE(dlg.listVisibleForTest());
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+        CHECK_FALSE(dlg.listVisibleForTest());  // 程序性写入不展开
+        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);  // 取消
     };
     FontSelection sel{L"Consolas", 11};
     CHECK_FALSE(dlg.showModal(host.hwnd, sel));
@@ -1956,7 +1874,7 @@ TEST_CASE("FontDialog Esc 取消不写回（TC-036）", "[ui][fontdialog]") {
     CHECK_FALSE(dlg.active());
 }
 
-TEST_CASE("FontDialog 未安装族名：不关闭 + 状态行错误 + 焦点回字体框（TC-037）",
+TEST_CASE("FontDialog 原生组合框未安装族名：不关闭 + 状态行错误 + 焦点回字体框（TC-037）",
           "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
@@ -1967,7 +1885,7 @@ TEST_CASE("FontDialog 未安装族名：不关闭 + 状态行错误 + 焦点回�
         CHECK(dlg.active());
         CHECK(IsWindow(dlg.dialogWindowForTest()));  // 不关闭
         CHECK(dlg.statusTextForTest() == L"字体「NoSuchFont-XYZ」未安装，请从列表中选择");
-        CHECK(GetFocus() == dlg.fontEditForTest());
+        CHECK(GetFocus() == dlg.fontEditForTest());  // 焦点回首个非法框（内嵌编辑框）
         // 随后 Esc 关闭：返回 false 且参数不变
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
     };
@@ -1976,7 +1894,7 @@ TEST_CASE("FontDialog 未安装族名：不关闭 + 状态行错误 + 焦点回�
     CHECK(sel == FontSelection{L"Consolas", 11});
 }
 
-TEST_CASE("FontDialog 大小越界：不关闭 + 状态行错误 + 焦点回大小框（TC-038）",
+TEST_CASE("FontDialog 原生组合框大小越界：不关闭 + 状态行错误 + 焦点回大小框（TC-038）",
           "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
@@ -1988,10 +1906,9 @@ TEST_CASE("FontDialog 大小越界：不关闭 + 状态行错误 + 焦点回大�
         CHECK(dlg.active());  // 不关闭（字体先校验通过，大小失败）
         CHECK(dlg.statusTextForTest() == L"大小须为 6 到 72 的整数");
         CHECK(GetFocus() == dlg.sizeEditForTest());
-        // 修正大小后确定（EN_CHANGE 展开大小列表时第一次 Enter 为提交）
+        // 修正大小后确定（程序性写入不展开；收起态 Enter 直达确定）
         SetWindowTextW(dlg.sizeEditForTest(), L"16");
-        SendMessageW(dlg.sizeEditForTest(), WM_KEYDOWN, VK_RETURN, 0);
-        if (dlg.active()) SendMessageW(dlg.sizeEditForTest(), WM_KEYDOWN, VK_RETURN, 0);
+        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_RETURN, 0);
     };
     FontSelection sel{L"Consolas", 11};
     CHECK(dlg.showModal(host.hwnd, sel));
@@ -1999,59 +1916,64 @@ TEST_CASE("FontDialog 大小越界：不关闭 + 状态行错误 + 焦点回大�
     CHECK(sel.family == L"Consolas");
 }
 
-TEST_CASE("FontDialog 字体框 VK_DOWN 展开全列表与移动钳制（TC-039）",
+TEST_CASE("FontDialog 原生组合框收起态 ↓ 展开与展开态 ↓ 原生移动（TC-039/TC-114）",
           "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
     FontDialog dlg;
-    const int total = static_cast<int>(EnumerateFontFamilies().size());
-    REQUIRE(total > 1);
     dlg.onOpened = [&]() {
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_DOWN, 0);
+        const HWND fontEdit = dlg.fontEditForTest();
+        const HWND fontCombo = dlg.fontComboForTest();
+        // 收起态 ↓：展开并吞掉
+        SendMessageW(fontEdit, WM_KEYDOWN, VK_DOWN, 0);
         CHECK(dlg.listVisibleForTest());
-        CHECK(dlg.listItemCountForTest() == total);  // ↓ 展开 = 全列表
+        CHECK(Dropped(fontCombo));
         const int sel0 = dlg.listSelectedForTest();
-        CHECK(sel0 >= 0);  // 高亮当前输入对应项（Consolas 必在列表内）
+        REQUIRE(sel0 >= 0);  // 展开即高亮当前输入对应项
         CHECK(dlg.listItemForTest(sel0) == L"Consolas");
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_DOWN, 0);
-        CHECK(dlg.listSelectedForTest() == std::min(total - 1, sel0 + 1));
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_DOWN, 0);
-        CHECK(dlg.listSelectedForTest() == std::min(total - 1, sel0 + 2));
-        for (int i = 0; i < total + 5; ++i) {  // 大量 ↓ → 末项钳制
-            SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_DOWN, 0);
-        }
-        CHECK(dlg.listSelectedForTest() == total - 1);
-        // Esc 两连发（焦点在字体框）：先收起展开列表、再取消关闭
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+        // 展开态 ↓：放行原生，系统移动高亮（递增）
+        SendMessageW(fontEdit, WM_KEYDOWN, VK_DOWN, 0);
+        CHECK(dlg.listVisibleForTest());  // 仍展开
+        CHECK(dlg.listSelectedForTest() == sel0 + 1);
+        // Esc 两连发（焦点在字体框）：先收起展开下拉、再取消关闭
+        SendMessageW(fontEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+        CHECK_FALSE(dlg.listVisibleForTest());
+        // 收起态 ↑ 与 ↓ 同代码路径展开（F-5 补钉）
+        SendMessageW(fontEdit, WM_KEYDOWN, VK_UP, 0);
+        CHECK(Dropped(fontCombo));
+        CHECK(dlg.listVisibleForTest());
+        SendMessageW(fontEdit, WM_KEYDOWN, VK_ESCAPE, 0);  // 收起
+        CHECK_FALSE(dlg.listVisibleForTest());
+        SendMessageW(fontEdit, WM_KEYDOWN, VK_ESCAPE, 0);  // 取消关闭
     };
     FontSelection sel{L"Consolas", 11};
     CHECK_FALSE(dlg.showModal(host.hwnd, sel));
 }
 
-TEST_CASE("FontDialog 列表展开时 Enter 提交高亮项并收起、再 Enter 才确定（TC-040）",
+TEST_CASE("FontDialog 原生组合框展开态 Enter 收起不关、再 Enter 确定（TC-040/TC-115）",
           "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
     FontDialog dlg;
     dlg.onOpened = [&]() {
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_DOWN, 0);
+        const HWND fontEdit = dlg.fontEditForTest();
+        SendMessageW(fontEdit, WM_KEYDOWN, VK_DOWN, 0);
         CHECK(dlg.listVisibleForTest());
         const int selIdx = dlg.listSelectedForTest();
         REQUIRE(selIdx >= 0);
         const std::wstring highlighted = dlg.listItemForTest(selIdx);
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_RETURN, 0);
-        CHECK_FALSE(dlg.listVisibleForTest());  // 列表收起
-        CHECK(dlg.active());                    // 对话框仍打开
-        CHECK(EditText(dlg.fontEditForTest()) == highlighted);  // 提交高亮项
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_RETURN, 0);  // 确定
+        SendMessageW(fontEdit, WM_KEYDOWN, VK_RETURN, 0);
+        CHECK_FALSE(dlg.listVisibleForTest());  // 下拉收起
+        CHECK(dlg.active());                    // 对话框不关
+        CHECK(EditText(fontEdit) == highlighted);  // 编辑区 = 高亮项
+        SendMessageW(fontEdit, WM_KEYDOWN, VK_RETURN, 0);  // 再 Enter：确定
     };
     FontSelection sel{L"Consolas", 11};
     CHECK(dlg.showModal(host.hwnd, sel));
     CHECK(sel.family == L"Consolas");
 }
 
-TEST_CASE("FontDialog 列表展开时 Esc 仅收起列表、再 Esc 才取消（TC-041）",
+TEST_CASE("FontDialog 原生组合框展开态 Esc 仅收起、再 Esc 取消（TC-041/TC-116）",
           "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
@@ -2069,56 +1991,29 @@ TEST_CASE("FontDialog 列表展开时 Esc 仅收起列表、再 Esc 才取消（
     CHECK(sel == FontSelection{L"Consolas", 11});
 }
 
-namespace {
-// 不区分大小写子串包含（ASCII 归一小写；过滤目标族名过滤词均为 ASCII）
-bool ContainsMonoNoCase(const std::wstring& s) {
-    std::wstring low = s;
-    for (wchar_t& c : low) {
-        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
-    }
-    return low.find(L"mono") != std::wstring::npos;
-}
-}  // namespace
-
-TEST_CASE("FontDialog 输入过滤：子串不区分大小写展开（TC-042）", "[ui][fontdialog]") {
-    NumberingHost host;
-    REQUIRE(host.hwnd != nullptr);
-    FontDialog dlg;
-    dlg.onOpened = [&]() {
-        SetWindowTextW(dlg.fontEditForTest(), L"mono");  // WM_SETTEXT 触发 EN_CHANGE
-        CHECK(dlg.listVisibleForTest());  // 有匹配 → 展开
-        const int n = dlg.listItemCountForTest();
-        REQUIRE(n > 0);
-        for (int i = 0; i < n; ++i) {
-            CHECK(ContainsMonoNoCase(dlg.listItemForTest(i)));  // 每项含 mono（不分大小写）
-        }
-        // Esc 两连发（焦点在字体框）：先收起过滤列表、再取消关闭
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
-    };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-}
-
-TEST_CASE("FontDialog Tab 流转：字体框→大小框→确定→取消循环、列表收起（TC-043）",
+TEST_CASE("FontDialog 原生组合框 Tab/Shift+Tab 流转与展开态收起（TC-043/TC-117）",
           "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
     FontDialog dlg;
-
-    // 第 1 轮：循环流转 + 展开态 Tab 收起列表
+    // 第 1 轮：循环流转 + 展开态 Tab 收起下拉并流转
     dlg.onOpened = [&]() {
         const HWND hwnd = dlg.dialogWindowForTest();
         CHECK(GetFocus() == dlg.fontEditForTest());
         SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_TAB, 0);
         CHECK(GetFocus() == dlg.sizeEditForTest());
+        // Shift+Tab 反向：大小框 → 字体框
+        SendShiftTab(dlg.sizeEditForTest());
+        CHECK(GetFocus() == dlg.fontEditForTest());
+        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_TAB, 0);
+        CHECK(GetFocus() == dlg.sizeEditForTest());  // 再次正向到大小框
         SendMessageW(dlg.sizeEditForTest(), WM_KEYDOWN, VK_TAB, 0);
         CHECK(GetFocus() == hwnd);  // 确定按钮（虚拟焦点：对话框窗口持键）
         SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
         CHECK(GetFocus() == hwnd);  // 取消按钮
         SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
         CHECK(GetFocus() == dlg.fontEditForTest());  // 循环回字体框
-        // 展开态 Tab：收起列表并流转
+        // 展开态 Tab：收起下拉并流转
         SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_DOWN, 0);
         CHECK(dlg.listVisibleForTest());
         SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_TAB, 0);
@@ -2150,30 +2045,32 @@ TEST_CASE("FontDialog Tab 流转：字体框→大小框→确定→取消循环
     CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
 }
 
-TEST_CASE("FontDialog 大小框 VK_DOWN：展开预设列表、高亮当前值、提交档位（TC-044）",
+TEST_CASE("FontDialog 原生组合框大小框 ↓：展开高亮当前值、原生移动、提交档位（TC-044）",
           "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
     FontDialog dlg;
     dlg.onOpened = [&]() {
-        SendMessageW(dlg.sizeEditForTest(), WM_KEYDOWN, VK_DOWN, 0);
+        const HWND sizeEdit = dlg.sizeEditForTest();
+        const HWND sizeCombo = dlg.sizeComboForTest();
+        SendMessageW(sizeEdit, WM_KEYDOWN, VK_DOWN, 0);
         CHECK(dlg.listVisibleForTest());
-        CHECK(dlg.listItemCountForTest() == 16);  // 预设档位数
-        CHECK(dlg.listSelectedForTest() == 3);    // "11" 为第 4 档
+        CHECK(SendMessageW(sizeCombo, CB_GETCOUNT, 0, 0) == 16);  // 预设档位数
+        CHECK(dlg.listSelectedForTest() == 3);    // 展开即高亮当前值 "11"（第 4 档）
         CHECK(dlg.listItemForTest(3) == L"11");
-        SendMessageW(dlg.sizeEditForTest(), WM_KEYDOWN, VK_DOWN, 0);
-        CHECK(dlg.listSelectedForTest() == 4);
-        SendMessageW(dlg.sizeEditForTest(), WM_KEYDOWN, VK_RETURN, 0);  // 提交 "12"
+        SendMessageW(sizeEdit, WM_KEYDOWN, VK_DOWN, 0);
+        CHECK(dlg.listSelectedForTest() == 4);    // 原生移动
+        SendMessageW(sizeEdit, WM_KEYDOWN, VK_RETURN, 0);  // 收起；文本 = 高亮档位
         CHECK_FALSE(dlg.listVisibleForTest());
-        CHECK(EditText(dlg.sizeEditForTest()) == L"12");
-        SendMessageW(dlg.sizeEditForTest(), WM_KEYDOWN, VK_RETURN, 0);  // 确定
+        CHECK(EditText(sizeEdit) == L"12");
+        SendMessageW(sizeEdit, WM_KEYDOWN, VK_RETURN, 0);  // 确定
     };
     FontSelection sel{L"Consolas", 11};
     CHECK(dlg.showModal(host.hwnd, sel));
     CHECK(sel.sizePt == 12);
 }
 
-TEST_CASE("FontDialog 列表展开时列表外按下：收起并吞掉点击（TC-045）",
+TEST_CASE("FontDialog 原生组合框展开态列表外点击收起且不触发确定（TC-045/TC-119）",
           "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
@@ -2181,17 +2078,19 @@ TEST_CASE("FontDialog 列表展开时列表外按下：收起并吞掉点击（T
     dlg.onOpened = [&]() {
         const HWND hwnd = dlg.dialogWindowForTest();
         SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_DOWN, 0);
-        CHECK(dlg.listVisibleForTest());
-        // 列表外按下：标题区（不在任何按钮/▼/EDIT/列表矩形内）
-        RECT rc{};
-        GetClientRect(hwnd, &rc);
-        const POINT outside{(rc.right) / 2, 10};
-        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(outside.x, outside.y));
-        SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(outside.x, outside.y));
-        CHECK_FALSE(dlg.listVisibleForTest());   // 列表收起
+        REQUIRE(dlg.listVisibleForTest());
+        // 展开期的鼠标捕获归系统下拉列表窗口（ComboLBox，线程级顶层弹出窗口；
+        // 本机实测无 owner，互斥展开 → 按「线程内可见的 ComboLBox」归属）——
+        // 列表外点击由系统捕获路径收口。离屏驱动：向捕获方（列表窗口）投递
+        // 客户区外坐标的 WM_LBUTTONDOWN/UP（捕获期鼠标消息带窗口坐标换算的
+        // 客户坐标，越界值合法）
+        const HWND listBox = DroppedListWindow();
+        REQUIRE(listBox != nullptr);  // 系统下拉列表窗口：线程内可见的唯一 ComboLBox
+        SendMessageW(listBox, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(-100, -100));
+        SendMessageW(listBox, WM_LBUTTONUP, 0, MAKELPARAM(-100, -100));
+        CHECK_FALSE(dlg.listVisibleForTest());   // 列表收起（系统捕获路径）
         CHECK(dlg.active());                     // 对话框未关闭
         CHECK(dlg.statusTextForTest().empty());  // 未触发确定（无校验错误）
-        CHECK(GetFocus() == dlg.fontEditForTest());  // 焦点项不变
         SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
     };
     FontSelection sel{L"Consolas", 11};
@@ -2199,7 +2098,7 @@ TEST_CASE("FontDialog 列表展开时列表外按下：收起并吞掉点击（T
     CHECK(sel == FontSelection{L"Consolas", 11});
 }
 
-TEST_CASE("FontDialog 模态期间禁用宿主、关闭后恢复（TC-046）", "[ui][fontdialog]") {
+TEST_CASE("FontDialog 原生组合框模态期间禁用宿主、关闭后恢复（TC-046）", "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
     REQUIRE(IsWindowEnabled(host.hwnd));
@@ -2214,7 +2113,7 @@ TEST_CASE("FontDialog 模态期间禁用宿主、关闭后恢复（TC-046）", "
     CHECK_FALSE(dlg.active());
 }
 
-TEST_CASE("FontDialog WM_DPICHANGED 重建布局收起列表且重建无 GDI 泄漏（TC-047）",
+TEST_CASE("FontDialog 原生组合框 WM_DPICHANGED 重建：Scale 几何/收起/零 GDI 泄漏（TC-047/TC-122）",
           "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
@@ -2222,25 +2121,53 @@ TEST_CASE("FontDialog WM_DPICHANGED 重建布局收起列表且重建无 GDI 泄
     dlg.onOpened = [&]() {
         const HWND hwnd = dlg.dialogWindowForTest();
         // 采样点放重建轮前后：showModal 整轮的 GetGuiResources 差值含系统侧
-        // 对象（EDIT caret / DWM / 主题句柄，基线 NumberingDialog 同款行为），
-        // 不宜做硬断言；字体重建轮只有 DeleteObject/CreateFontW，泄漏立即暴露
+        // 对象（EDIT caret / DWM / 主题句柄），不宜做硬断言；字体重建轮只有
+        // DeleteObject/CreateFontW，泄漏立即暴露
         const auto gdi = [&] {
             return GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         };
+        // 组合框几何：宽 = 标签列右缘 → 右内边距；收起态窗口高 = 编辑区行高 +
+        // 系统边框（本机实测 6px 设备像素，100%/200% 同值，不随 DPI 缩放——
+        // 下拉列表高由 CB_SETMINVISIBLE × 列表行高驱动，展开时由系统定）
+        const auto checkComboGeometry = [&](UINT dpi) {
+            const int expectW = Scale(fontdialog_metrics::Width, dpi) -
+                                2 * Scale(fontdialog_metrics::PaddingH, dpi) -
+                                Scale(fontdialog_metrics::LabelWidth, dpi);
+            const int expectH = Scale(fontdialog_metrics::EditHeight, dpi) + 6;
+            RECT cr{};
+            GetWindowRect(dlg.fontComboForTest(), &cr);
+            CHECK((cr.right - cr.left) == expectW);
+            CHECK((cr.bottom - cr.top) == expectH);
+            RECT sr{};
+            GetWindowRect(dlg.sizeComboForTest(), &sr);
+            CHECK((sr.right - sr.left) == expectW);
+            CHECK((sr.bottom - sr.top) == expectH);
+            // 内嵌编辑框高度 = Scale(28)（重建后仍随 DPI）
+            RECT er{};
+            GetWindowRect(dlg.fontEditForTest(), &er);
+            CHECK((er.bottom - er.top) == Scale(fontdialog_metrics::EditHeight, dpi));
+        };
+        // 展开一次再收起过站：原生组合框首次展开会惰性分配系统侧对象（下拉
+        // 列表窗口/caret 等，实测净增 2 且收起后保留）——先过站再取基线，
+        // 后续 DPI 重建轮的差值才只反映本对话框的字体/画刷重建
         SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_DOWN, 0);
         CHECK(dlg.listVisibleForTest());
+        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+        CHECK_FALSE(dlg.listVisibleForTest());
         const DWORD gdiBefore = gdi();
         // 模拟 DPI 100% → 200%（wParam HIWORD = y dpi = 192）
         SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(192, 192), 0);
         RECT after{};
         GetWindowRect(hwnd, &after);
         CHECK((after.right - after.left) == Scale(fontdialog_metrics::Width, 192));
-        CHECK_FALSE(dlg.listVisibleForTest());  // 展开中的列表在 DPI 变化时收起
-        CHECK(gdi() == gdiBefore);  // 重建轮零净增（旧字体/画刷删除无泄漏）
+        CHECK_FALSE(dlg.listVisibleForTest());  // 展开中的下拉在 DPI 变化时收起
+        checkComboGeometry(192);
+        CHECK(gdi() == gdiBefore);  // 重建轮零净增（旧字体删除无泄漏）
         // 再回 100% 一轮：二次重建同样零净增（防每轮字体累积泄漏）
         SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(96, 96), 0);
         GetWindowRect(hwnd, &after);
         CHECK((after.right - after.left) == Scale(fontdialog_metrics::Width, 96));
+        checkComboGeometry(96);
         CHECK(gdi() == gdiBefore);
         SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
     };
@@ -2248,29 +2175,295 @@ TEST_CASE("FontDialog WM_DPICHANGED 重建布局收起列表且重建无 GDI 泄
     CHECK_FALSE(dlg.showModal(host.hwnd, sel));
 }
 
-TEST_CASE("FontDialog 捕获被夺/应用失活时收起展开列表（F2）", "[ui][fontdialog]") {
+TEST_CASE("FontDialog 原生组合框应用失活时收起展开下拉（F2/TC-123）", "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
     FontDialog dlg;
     dlg.onOpened = [&]() {
         const HWND hwnd = dlg.dialogWindowForTest();
-        // 1) 展开字体列表
-        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_DOWN, 0);
-        CHECK(dlg.listVisibleForTest());
-        // 2) 模拟捕获被系统剥夺：测试侧抢占捕获 → 对话框同步收到
-        //    WM_CAPTURECHANGED → 列表收起（含预览回退输入框）
-        SetCapture(host.hwnd);
-        CHECK_FALSE(dlg.listVisibleForTest());
-        CHECK(dlg.active());  // 对话框不关
-        ReleaseCapture();
-        // 3) 再次展开后模拟应用失活（WM_ACTIVATEAPP wParam=FALSE）
+        // 展开字体下拉 → 应用失活（WM_ACTIVATEAPP wParam=FALSE）→ 系统下拉收起；
+        // 捕获被夺收口不再适用（捕获归系统下拉列表，不经对话框——原 F2 的
+        // 「测试侧抢捕获」子场景随自绘列表移除）
         SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_DOWN, 0);
         CHECK(dlg.listVisibleForTest());
         SendMessageW(hwnd, WM_ACTIVATEAPP, FALSE, 0);
         CHECK_FALSE(dlg.listVisibleForTest());
-        CHECK(dlg.active());
-        // 4) Esc 关闭（此时列表已收，Esc 直达取消）
+        CHECK(dlg.active());  // 对话框不关
+        // Esc 关闭（此时下拉已收，Esc 直达取消）
         SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+    };
+    FontSelection sel{L"Consolas", 11};
+    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
+    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+}
+
+// —— 键入定位与箭头点击（TC-111/112/113/118/121 新增；原生组合框语义）——
+
+TEST_CASE("FontDialog 原生组合框键入定位：C → Con（TC-111/TC-112）", "[ui][fontdialog]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    FontDialog dlg;
+    const std::vector<std::wstring> fams = EnumerateFontFamilies();
+    dlg.onOpened = [&]() {
+        const HWND fontEdit = dlg.fontEditForTest();
+        // TC-111：全选后投递 WM_CHAR 'C'（用户键入路径）
+        SendMessageW(fontEdit, EM_SETSEL, 0, -1);
+        TypeChar(fontEdit, L'C');
+        CHECK(dlg.listVisibleForTest());  // 首键入自动展开（DEC-020）
+        std::wstring expectFirstC;
+        for (const std::wstring& f : fams) {
+            if (!f.empty() && _wcsnicmp(f.c_str(), L"C", 1) == 0) {
+                expectFirstC = f;  // 枚举序首个 C 前缀族
+                break;
+            }
+        }
+        CHECK_FALSE(expectFirstC.empty());
+        const int selC = dlg.listSelectedForTest();
+        REQUIRE(selC >= 0);
+        CHECK(dlg.listItemForTest(selC) == expectFirstC);
+        // TC-112：继续键入 'o'、'n'
+        TypeChar(fontEdit, L'o');
+        TypeChar(fontEdit, L'n');
+        CHECK(dlg.listVisibleForTest());  // 仍展开
+        std::wstring expectCon;
+        for (const std::wstring& f : fams) {
+            if (f.size() >= 3 && _wcsnicmp(f.c_str(), L"Con", 3) == 0) {
+                expectCon = f;  // 枚举序首个 Con 前缀族
+                break;
+            }
+        }
+        const int selCon = dlg.listSelectedForTest();
+        REQUIRE(selCon >= 0);
+        CHECK(dlg.listItemForTest(selCon) == expectCon);
+        CHECK(expectCon == L"Consolas");  // Win10/11 自带（冗余校验）
+        // 编辑区文本 = 键入前缀（WM_CHAR 拦截路径自管理文本：定位高亮移动、
+        // 键入串保留——与测试用例 TC-112 口径一致）
+        CHECK(EditText(fontEdit) == L"Con");
+        // Esc 两连发（焦点在字体框）：先收起下拉、再取消关闭
+        SendMessageW(fontEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+        CHECK_FALSE(dlg.listVisibleForTest());
+        SendMessageW(fontEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+    };
+    FontSelection sel{L"Consolas", 11};
+    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
+    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+}
+
+TEST_CASE("FontDialog 原生组合框 WM_SETTEXT 预填不触发展开（TC-113）", "[ui][fontdialog]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    FontDialog dlg;
+    dlg.onOpened = [&]() {
+        // showModal 预填路径（enChangeGuard_ 抑制）：打开即未展开
+        CHECK_FALSE(dlg.listVisibleForTest());
+        CHECK_FALSE(Dropped(dlg.fontComboForTest()));
+        CHECK_FALSE(Dropped(dlg.sizeComboForTest()));
+        // 测试侧程序性 WM_SETTEXT 同属程序写入：不触发键入自动展开
+        SetWindowTextW(dlg.fontEditForTest(), L"Consolas");
+        CHECK_FALSE(dlg.listVisibleForTest());
+        SetWindowTextW(dlg.sizeEditForTest(), L"11");
+        CHECK_FALSE(dlg.listVisibleForTest());
+        SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+    };
+    FontSelection sel{L"Consolas", 11};
+    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
+    CHECK(sel == FontSelection{L"Consolas", 11});
+}
+
+TEST_CASE("FontDialog 原生组合框非 WM_CHAR 编辑路径不自动展开（TC-124）",
+          "[ui][fontdialog]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    FontDialog dlg;
+    dlg.onOpened = [&]() {
+        const HWND fontEdit = dlg.fontEditForTest();
+        const HWND fontCombo = dlg.fontComboForTest();
+        // 粘贴/剪切/Del/撤销等非 WM_CHAR 编辑路径的离屏复刻：EM_REPLACESEL
+        // 替换全选写入。实测（本机 Win11）：EM_REPLACESEL 经内嵌 EDIT 产生
+        // EN_CHANGE 并被组合框转发为 CBN_EDITCHANGE（展开态复测时组合框会
+        // 清除列表选中 CB_GETCURSEL，证明该链路存在）；调整后的对话框在此
+        // 路径仅按编辑区文本刷新预览、不自动展开（DEC-020 仅键入字符路径），
+        // 写入文本不会被展开重同步覆盖
+        SendMessageW(fontEdit, EM_SETSEL, 0, -1);
+        SendMessageW(fontEdit, EM_REPLACESEL, TRUE,
+                     reinterpret_cast<LPARAM>(L"Segoe UI"));
+        CHECK_FALSE(Dropped(fontCombo));        // 不自动展开（CBN_EDITCHANGE 收口）
+        CHECK_FALSE(dlg.listVisibleForTest());
+        CHECK(EditText(fontEdit) == L"Segoe UI");  // 文本保留（无重同步覆盖）
+        SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+    };
+    FontSelection sel{L"Consolas", 11};
+    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
+    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+}
+
+TEST_CASE("FontDialog 原生组合框箭头区点击展开/收起（TC-118）", "[ui][fontdialog]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    FontDialog dlg;
+    dlg.onOpened = [&]() {
+        const HWND hwnd = dlg.dialogWindowForTest();
+        const HWND fontCombo = dlg.fontComboForTest();
+        // 箭头区：组合框右端、宽 SM_CXVSCROLL；y 取编辑区行高中点（客户区坐标）
+        RECT cr{};
+        GetClientRect(fontCombo, &cr);
+        const int editH = static_cast<int>(
+            SendMessageW(fontCombo, CB_GETITEMHEIGHT, static_cast<WPARAM>(-1), 0));
+        const int cxV = GetSystemMetrics(SM_CXVSCROLL);
+        const LPARAM arrow = MAKELPARAM(cr.right - cxV / 2, editH / 2);
+        // 第 1 次按下/抬起 → 展开
+        SendMessageW(fontCombo, WM_LBUTTONDOWN, MK_LBUTTON, arrow);
+        SendMessageW(fontCombo, WM_LBUTTONUP, 0, arrow);
+        CHECK(dlg.listVisibleForTest());
+        // 下拉列表高由 CB_SETMINVISIBLE(可见行数常量 12) × 列表行高驱动：
+        // 列表窗口至少完整容纳 12 行（滚动条可浏览全部字体）
+        {
+            const HWND listBox = DroppedListWindow();
+            REQUIRE(listBox != nullptr);
+            RECT lr{};
+            GetWindowRect(listBox, &lr);
+            CHECK((lr.bottom - lr.top) >= fontdialog_metrics::DropdownRows *
+                        Scale(fontdialog_metrics::DropdownRowHeight,
+                              WindowDpi(fontCombo)));
+        }
+        // 第 2 次按下/抬起 → 收起
+        SendMessageW(fontCombo, WM_LBUTTONDOWN, MK_LBUTTON, arrow);
+        SendMessageW(fontCombo, WM_LBUTTONUP, 0, arrow);
+        CHECK_FALSE(dlg.listVisibleForTest());
+        CHECK(dlg.active());                     // 未触发确定/取消
+        CHECK(dlg.statusTextForTest().empty());
+        SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+    };
+    FontSelection sel{L"Consolas", 11};
+    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
+    CHECK(sel == FontSelection{L"Consolas", 11});
+}
+
+TEST_CASE("FontDialog 原生组合框大小框键入 '2' 定位首个 2 前缀档位（TC-121）",
+          "[ui][fontdialog]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    FontDialog dlg;
+    dlg.onOpened = [&]() {
+        const HWND sizeEdit = dlg.sizeEditForTest();
+        // 全选后键入 '2'：自动展开且定位首个 '2' 前缀档位（"20"，第 9 档）
+        SendMessageW(sizeEdit, EM_SETSEL, 0, -1);
+        TypeChar(sizeEdit, L'2');
+        CHECK(dlg.listVisibleForTest());
+        const int sel = dlg.listSelectedForTest();
+        REQUIRE(sel >= 0);
+        CHECK(dlg.listItemForTest(sel) == L"20");
+        // Esc 两连发（焦点在大小框）：先收起下拉、再取消关闭
+        SendMessageW(sizeEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+        CHECK_FALSE(dlg.listVisibleForTest());
+        SendMessageW(sizeEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+    };
+    FontSelection sel{L"Consolas", 11};
+    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
+    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+}
+
+// —— 补测（独立测试 T 轮追加）：DEC-023 成立前提「展开后焦点仍在内嵌编辑框」
+// 的进程内钉住，与非 WM_CHAR 编辑路径（EM_REPLACESEL，粘贴/剪切/Del/撤销的
+// 离屏复刻）在收起/展开双态下的行为（DEC-024 / I1 实测结论复核；TC-124 的
+// 扩展口径：未安装族名 + 展开态）——
+
+TEST_CASE("FontDialog 原生组合框展开后焦点仍在内嵌编辑框 + 非 WM_CHAR 写入双态不收起不展开（DEC-023/DEC-024 补充）",
+          "[ui][fontdialog]") {
+    // 第 1 轮：展开后焦点钉在内嵌编辑框（真实键盘路由可抵达 WM_CHAR 键入的
+    // 前提）；展开态 EM_REPLACESEL → 不收起、文本不被展开重同步覆盖
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    FontDialog dlg;
+    dlg.onOpened = [&]() {
+        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_DOWN, 0);
+        CHECK(dlg.listVisibleForTest());
+        CHECK(GetFocus() == dlg.fontEditForTest());  // DEC-023 前提：焦点未迁移
+        // 展开态写入未安装族名：不收起、文本保持
+        SendMessageW(dlg.fontEditForTest(), EM_SETSEL, 0, -1);
+        SendMessageW(dlg.fontEditForTest(), EM_REPLACESEL, TRUE,
+                     reinterpret_cast<LPARAM>(L"NoSuchFont-XYZ"));
+        CHECK(Dropped(dlg.fontComboForTest()));
+        CHECK(EditText(dlg.fontEditForTest()) == L"NoSuchFont-XYZ");
+        // 展开态写入已安装族名：同样不收起、文本保持
+        SendMessageW(dlg.fontEditForTest(), EM_SETSEL, 0, -1);
+        SendMessageW(dlg.fontEditForTest(), EM_REPLACESEL, TRUE,
+                     reinterpret_cast<LPARAM>(L"Segoe UI"));
+        CHECK(Dropped(dlg.fontComboForTest()));
+        CHECK(EditText(dlg.fontEditForTest()) == L"Segoe UI");
+        // Esc 两连发（焦点在字体框）：先收起下拉、再取消关闭
+        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+        CHECK_FALSE(dlg.listVisibleForTest());
+        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+    };
+    FontSelection sel{L"Consolas", 11};
+    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
+    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+
+    // 第 2 轮：收起态 EM_REPLACESEL 未安装族名 → 不自动展开、文本保持；确定
+    // 校验按编辑区文本报错并回焦点（校验链路按文本的间接验证；预览绘制无
+    // 测试钩子，见测试报告说明）
+    dlg.onOpened = [&]() {
+        SendMessageW(dlg.fontEditForTest(), EM_SETSEL, 0, -1);
+        SendMessageW(dlg.fontEditForTest(), EM_REPLACESEL, TRUE,
+                     reinterpret_cast<LPARAM>(L"NoSuchFont-XYZ"));
+        CHECK_FALSE(Dropped(dlg.fontComboForTest()));  // 不自动展开（DEC-024）
+        CHECK_FALSE(dlg.listVisibleForTest());
+        CHECK(EditText(dlg.fontEditForTest()) == L"NoSuchFont-XYZ");  // 文本保持
+        SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_RETURN, 0);  // 确定
+        CHECK(dlg.active());  // 未安装族名：不关闭
+        CHECK_FALSE(dlg.statusTextForTest().empty());  // 状态行错误
+        CHECK(GetFocus() == dlg.fontEditForTest());  // 焦点回首个非法框
+        SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+    };
+    sel = FontSelection{L"Consolas", 11};
+    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
+    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+}
+
+// TC-125U：onEditChar 的「键入无前缀匹配 → 自动收起」分支补钉（F-3；编号用
+// TC-125U 避免与用例文档的 TC-125（verify-font-selftest.ps1，e2e）冲突）。
+TEST_CASE("FontDialog 原生组合框键入无前缀匹配自动收起（TC-125U）", "[ui][fontdialog]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    FontDialog dlg;
+    const std::vector<std::wstring> fams = EnumerateFontFamilies();
+    dlg.onOpened = [&]() {
+        const HWND fontEdit = dlg.fontEditForTest();
+        const HWND fontCombo = dlg.fontComboForTest();
+        // 动态构造确定不存在的前缀：'C' + 首个使 "C"+ch 不前缀匹配任何族
+        // 的字符（拉丁稀疏位 + 非拉丁区候选；动态校验保证不依赖具体机器
+        // 字体清单，换机仍稳健）
+        const auto hasPrefix = [&](const std::wstring& p) {
+            for (const std::wstring& f : fams) {
+                if (f.size() >= p.size() &&
+                    _wcsnicmp(f.c_str(), p.c_str(), p.size()) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        wchar_t bogus = 0;
+        for (const wchar_t* p = L"zq€αΩ한"; *p; ++p) {
+            if (!hasPrefix(std::wstring(L"C") + *p)) {
+                bogus = *p;
+                break;
+            }
+        }
+        REQUIRE(bogus != 0);  // 候选字符不可能全部撞上既有族名
+        // 逐字键入 'C'：展开且高亮首个 C 前缀族
+        SendMessageW(fontEdit, EM_SETSEL, 0, -1);
+        TypeChar(fontEdit, L'C');
+        CHECK(Dropped(fontCombo));
+        CHECK(dlg.listVisibleForTest());
+        CHECK(dlg.listSelectedForTest() >= 0);
+        // 继续键入使前缀无匹配：下拉自动收起（onEditChar 无匹配收口分支）
+        TypeChar(fontEdit, bogus);
+        CHECK_FALSE(Dropped(fontCombo));
+        CHECK_FALSE(dlg.listVisibleForTest());
+        CHECK(EditText(fontEdit) == (std::wstring(L"C") + bogus));  // 键入前缀保留
+        CHECK(dlg.active());  // 对话框未关闭
+        SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
     };
     FontSelection sel{L"Consolas", 11};
     CHECK_FALSE(dlg.showModal(host.hwnd, sel));

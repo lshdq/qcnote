@@ -1,7 +1,9 @@
 // 字体对话框实现。窗口骨架（WS_POPUP + CS_SAVEBITS/CS_DROPSHADOW + Win11
 // 圆角 + 模态循环 + 把手拖动 + 边界约束 + DPI/双主题）与 ui/numberingdialog.cpp
-// 同模式（本任务有意复制骨架而非抽取公共基类，见需求「非目标」）；输入框为
-// 原生 EDIT 子控件（换肤见头文件注释）；下拉列表为 DropdownList 子窗口。
+// 同模式（本任务有意复制骨架而非抽取公共基类，见需求「非目标」）；字体/大小
+// 两行为原生 COMBOBOX（CBS_DROPDOWN）：下拉窗口（系统顶层弹出）、输入前缀
+// 定位、点击/滚动、鼠标捕获与指针行为全部由系统接管；对话框仅子类化两内嵌
+// 编辑框处理流转键（Enter/Esc/Tab/收起态 ↑↓）。
 #include "ui/fontdialog.h"
 
 #include <windowsx.h>
@@ -18,9 +20,9 @@ namespace ui {
 namespace {
 
 constexpr wchar_t kFontDialogClassName[] = L"QcnoteFontDialog";
-constexpr int kFontEditId = 100;
-constexpr int kSizeEditId = 101;
-constexpr UINT_PTR kEditSubclassId = 0x51431104;  // 'QC2\4'
+constexpr int kFontComboId = 100;  // 字体组合框（沿用原输入框 ID，e2e 定位）
+constexpr int kSizeComboId = 101;  // 字号组合框
+constexpr UINT_PTR kEditSubclassId = 0x51431104;  // 内嵌编辑框子类化 id（'QC2'）
 
 // 大小预设档位（与系统字体对话框一致）
 const std::vector<std::wstring>& SizePresets() {
@@ -31,46 +33,109 @@ const std::vector<std::wstring>& SizePresets() {
     return kPresets;
 }
 
-// 读取 EDIT 全文（无固定上限）：WM_GETTEXTLENGTH 先量长再动态取，超长输入
-//（粘贴大段文本）不截断
-std::wstring EditTextContent(HWND edit) {
-    if (!edit) return {};
-    const int len = static_cast<int>(SendMessageW(edit, WM_GETTEXTLENGTH, 0, 0));
+// 读取窗口文本（组合框 = 内嵌编辑框文本；无固定上限）：WM_GETTEXTLENGTH 先
+// 量长再动态取，超长输入（粘贴大段文本）不截断
+std::wstring WindowTextContent(HWND hwnd) {
+    if (!hwnd) return {};
+    const int len = static_cast<int>(SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0));
     if (len <= 0) return {};
     std::wstring text(static_cast<std::size_t>(len) + 1, L'\0');
-    const int copied = static_cast<int>(SendMessageW(edit, WM_GETTEXT,
+    const int copied = static_cast<int>(SendMessageW(hwnd, WM_GETTEXT,
                                                      static_cast<WPARAM>(len + 1),
                                                      reinterpret_cast<LPARAM>(text.data())));
     text.resize(static_cast<std::size_t>(copied < 0 ? 0 : copied));
     return text;
 }
 
-// 不区分大小写子串匹配（needle 空串恒匹配 = 无过滤文本时显示全列表）
-bool ContainsNoCase(const std::wstring& hay, const std::wstring& needle) {
-    if (needle.empty()) return true;
-    const int n = static_cast<int>(needle.size());
-    const int last = static_cast<int>(hay.size()) - n;
-    if (last < 0) return false;
-    for (int i = 0; i <= last; ++i) {
-        if (_wcsnicmp(hay.c_str() + i, needle.c_str(), n) == 0) return true;
-    }
-    return false;
+// 组合框创建/重排参考总高 = 编辑区高 + 可见行 × 列表行高 + 上下边框（设备
+// 像素）。本机 Win11 实测：收起态组合框窗口高由系统按「编辑区行高 + 系统边框
+//（约 6px 设备像素，不随 DPI 缩放）」管理，下拉列表高由 CB_SETMINVISIBLE ×
+// 列表行高驱动——此参考值仅作为创建/SetWindowPos 的名义高度传入，实际几何在
+// layoutCombo 中经行高设置归一。
+int ComboTotalHeight(UINT dpi) {
+    return Scale(fontdialog_metrics::EditHeight, dpi) +
+           fontdialog_metrics::DropdownRows *
+               Scale(fontdialog_metrics::DropdownRowHeight, dpi) +
+           2;  // 列表上下各 1px 边框
 }
 
-// ▼ 按钮字形（实心小三角，形状线索；与滚动条箭头字形同款）
-void drawDropGlyph(HDC dc, const RECT& btn, COLORREF color) {
-    const int w = btn.right - btn.left;
-    const int h = btn.bottom - btn.top;
-    if (w <= 0 || h <= 0) return;
-    const LONG cx = (btn.left + btn.right) / 2;
-    const LONG cy = (btn.top + btn.bottom) / 2;
-    const LONG s = static_cast<LONG>(std::max(2, std::min(w, h) / 4));
-    const POINT pts[3]{{cx - s, cy - s / 2}, {cx + s, cy - s / 2}, {cx, cy + s}};
-    HBRUSH brush = CreateSolidBrush(color);
-    const HGDIOBJ old = SelectObject(dc, brush);
-    Polygon(dc, pts, 3);
-    SelectObject(dc, old);
-    DeleteObject(brush);
+// uxtheme SetWindowTheme 动态解析：exe 与单测目标不新增 uxtheme.lib 链接依赖
+//（与 theme.cpp ApplyDarkExplorerThemeClass / WindowDpi 同模式；系统必有
+// uxtheme.dll，失败静默）。本 TU 自持解析与主题类字串，不复用 theme.cpp。
+using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
+SetWindowThemeFn ComboSetWindowThemeFn() {
+    static const auto fn = reinterpret_cast<SetWindowThemeFn>(
+        reinterpret_cast<void*>(::GetProcAddress(
+            ::GetModuleHandleW(L"uxtheme.dll"), "SetWindowTheme")));
+    return fn;
+}
+
+// 组合框主题（DEC-021）：深色套非公开主题类 DarkMode_CFD（组合框整体，含内嵌
+// 编辑框与按钮）；浅色置空恢复系统默认。类不存在（Win10 1809 前旧系统）时
+// SetWindowTheme 返回错误、视觉保持默认——静默回退，无副作用。
+void ApplyComboTheme(HWND combo, bool dark) {
+    if (!combo) return;
+    if (const SetWindowThemeFn fn = ComboSetWindowThemeFn()) {
+        fn(combo, dark ? L"DarkMode_CFD" : nullptr, nullptr);
+    }
+}
+
+// 下拉列表窗口主题：套 DarkMode_Explorer（深色滚动条/高亮等系统表面，与既有
+// EDIT 换肤同口径）。失败静默（个别系统版本下拉仍为浅色——DEC-021 已知限制）。
+void ApplyListDarkTheme(HWND list) {
+    if (!list) return;
+    if (const SetWindowThemeFn fn = ComboSetWindowThemeFn()) {
+        fn(list, L"DarkMode_Explorer", nullptr);
+    }
+}
+
+// ComboLBox 归属查找上下文（visible = 线程内当前可见的 ComboLBox）
+struct ComboListFinder {
+    HWND visible = nullptr;
+};
+
+BOOL CALLBACK ComboListEnumProc(HWND hwnd, LPARAM lp) {
+    auto* ctx = reinterpret_cast<ComboListFinder*>(lp);
+    wchar_t cls[32] = {};
+    if (GetClassNameW(hwnd, cls, 32) == 0 || lstrcmpW(cls, L"ComboLBox") != 0) {
+        return TRUE;
+    }
+    if (IsWindowVisible(hwnd)) {
+        ctx->visible = hwnd;
+        return FALSE;  // 命中提前结束
+    }
+    return TRUE;
+}
+
+// 组合框下拉列表窗口定位。本机 Win11 实测：ComboLBox 不是组合框的子窗口
+//（组合框子窗口里只有内嵌 EDIT），而是线程级顶层弹出窗口，且无 owner
+//（GetWindow(GW_OWNER) == nullptr，系统未建立与组合框的归属链）。同一时刻
+// 至多一个下拉展开（组合框互斥：展开另一个会先收起当前），故按「线程内当前
+// 可见的 ComboLBox」归属不会误认。查找顺序：① 子窗口兜底（防御历史/其他
+// 实现形态）；② EnumThreadWindows 取可见者。全部失败返回 nullptr：调用方
+// 静默跳过主题套用，不崩溃、不弹错。
+HWND FindComboListWindow(HWND combo) {
+    if (!combo || !IsWindow(combo)) return nullptr;
+    if (HWND child = FindWindowExW(combo, nullptr, L"ComboLBox", nullptr)) return child;
+    ComboListFinder ctx;
+    EnumThreadWindows(GetCurrentThreadId(), ComboListEnumProc,
+                      reinterpret_cast<LPARAM>(&ctx));
+    return ctx.visible;
+}
+
+// CB_INITSTORAGE 预分配 + 逐项 CB_ADDSTRING：字体为枚举序（不区分大小写升序）、
+// 字号为预设序；不加 CBS_SORT（保持来源排序）
+void FillCombo(HWND combo, const std::vector<std::wstring>& items) {
+    if (!combo) return;
+    const int count = static_cast<int>(items.size());
+    if (count > 0) {
+        SendMessageW(combo, CB_INITSTORAGE, static_cast<WPARAM>(count),
+                     static_cast<WPARAM>(count) * 64);
+    }
+    for (const std::wstring& item : items) {
+        SendMessageW(combo, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(item.c_str()));
+    }
 }
 
 bool RegisterFontDialogClass() {
@@ -186,7 +251,6 @@ bool ParseFontSize(std::wstring_view text, int& outSizePt, std::wstring& errorTe
 
 FontDialog::~FontDialog() {
     // 防御兜底（正常路径 showModal 出口已清理；对话框未走完即析构时释放）
-    if (editBkBrush_) DeleteObject(editBkBrush_);
     if (titleFont_) DeleteObject(titleFont_);
     if (bodyFont_) DeleteObject(bodyFont_);
     previewFont_.reset(nullptr);
@@ -204,9 +268,6 @@ bool FontDialog::showModal(HWND owner, FontSelection& sel) {
     focusVisible_ = false;
     statusText_.clear();
     statusIsError_ = false;
-    openList_ = OpenList::None;
-    captured_ = false;
-    forwardedPress_ = false;
     enChangeGuard_ = 0;
     families_ = EnumerateFontFamilies();  // 每次打开枚举一次（毫秒级）
     // 预填当前生效字体（防御钳制字号到合法范围）
@@ -222,7 +283,6 @@ bool FontDialog::showModal(HWND owner, FontSelection& sel) {
                             0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    editBkBrush_ = CreateSolidBrush(ToColorRef(CurrentPalette().contentBackground));
     rebuildPreviewFont();
 
     buildLayout();
@@ -241,11 +301,10 @@ bool FontDialog::showModal(HWND owner, FontSelection& sel) {
                             initial.left, initial.top, width_, height_, owner_, nullptr,
                             GetModuleHandleW(nullptr), nullptr);
     if (!hwnd_) {
-        // 创建失败：回滚宿主使能并释放已建字体/画刷（与 showModal 出口一致）
+        // 创建失败：回滚宿主使能并释放已建字体（与 showModal 出口一致）
         EnableWindow(owner, TRUE);
         if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
         if (bodyFont_) { DeleteObject(bodyFont_); bodyFont_ = nullptr; }
-        if (editBkBrush_) { DeleteObject(editBkBrush_); editBkBrush_ = nullptr; }
         previewFont_.reset(nullptr);
         owner_ = nullptr;
         active_ = false;
@@ -256,38 +315,42 @@ bool FontDialog::showModal(HWND owner, FontSelection& sel) {
     DwmSetWindowAttribute(hwnd_, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
     SetImmersiveDark(hwnd_, IsDarkTheme());  // 深色主题下弹出层 DWM 表面随动
 
-    // 输入框（原生 EDIT；1px 内缩让父窗口外圈描边可见）
-    const auto createEdit = [&](int id, const RECT& r) {
-        HWND edit = CreateWindowExW(0, L"EDIT", nullptr,
-                                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                    r.left + 1, r.top + 1, r.right - r.left - 2,
-                                    r.bottom - r.top - 2, hwnd_,
-                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                                    GetModuleHandleW(nullptr), nullptr);
-        if (edit) ApplyDarkExplorerThemeClass(edit, IsDarkTheme());
-        return edit;
+    // 字体/大小组合框（原生 COMBOBOX；下拉为系统顶层弹出窗口，创建高度即含
+    // 下拉区的总高，未展开时可见部分仅编辑区行）
+    const auto createCombo = [&](int id, const RECT& r) {
+        HWND combo = CreateWindowExW(
+            0, L"COMBOBOX", nullptr,
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWN |
+                CBS_AUTOHSCROLL | CBS_NOINTEGRALHEIGHT,
+            r.left, r.top, r.right - r.left, ComboTotalHeight(dpi_), hwnd_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+            GetModuleHandleW(nullptr), nullptr);
+        if (combo) {
+            SendMessageW(combo, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont_), TRUE);
+            ApplyComboTheme(combo, IsDarkTheme());  // 深色 DarkMode_CFD（DEC-021）
+        }
+        return combo;
     };
-    fontEdit_ = createEdit(kFontEditId, fontEditRect_);
-    sizeEdit_ = createEdit(kSizeEditId, sizeEditRect_);
-    SendMessageW(fontEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont_), TRUE);
-    SendMessageW(sizeEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont_), TRUE);
-    // 程序性预填（EN_CHANGE 抑制：打开时列表不展开，TC-034 口径）
-    setEditText(fontEdit_, previewFamily_);
-    setEditText(sizeEdit_, std::to_wstring(previewSizePt_));
+    fontCombo_ = createCombo(kFontComboId, fontComboRect_);
+    sizeCombo_ = createCombo(kSizeComboId, sizeComboRect_);
+    layoutCombo(fontCombo_, fontComboRect_);  // 行高/几何随 DPI 归一
+    layoutCombo(sizeCombo_, sizeComboRect_);
 
-    // EDIT 子类化（dwRefData = this；键拦截见 FontEditSubclassProc）
+    // 内嵌编辑框（系统创建组合框时生成）：子类化流转键（FontEditSubclassProc）
+    fontEdit_ = FindWindowExW(fontCombo_, nullptr, L"Edit", nullptr);
+    sizeEdit_ = FindWindowExW(sizeCombo_, nullptr, L"Edit", nullptr);
     SetWindowSubclass(fontEdit_, FontEditSubclassProc, kEditSubclassId,
                       reinterpret_cast<DWORD_PTR>(this));
     SetWindowSubclass(sizeEdit_, FontEditSubclassProc, kEditSubclassId,
                       reinterpret_cast<DWORD_PTR>(this));
 
-    // 下拉列表子窗口（初始隐藏）；回调在 showModal 每轮连接（lambda 捕 this）
-    fontList_.create(hwnd_);
-    sizeList_.create(hwnd_);
-    fontList_.onSelectionChanged = [this](int) { previewFromSelection(); };
-    sizeList_.onSelectionChanged = [this](int) { previewFromSelection(); };
-    fontList_.onItemClicked = [this](int) { commitList(OpenList::Font); };
-    sizeList_.onItemClicked = [this](int) { commitList(OpenList::Size); };
+    // 填充列表项（枚举族 / 字号预设；来源已排序，不加 CBS_SORT）
+    FillCombo(fontCombo_, families_);
+    FillCombo(sizeCombo_, SizePresets());
+
+    // 程序性预填（CBN_EDITCHANGE 抑制：打开时下拉不展开，TC-034 口径）
+    setEditText(fontCombo_, previewFamily_);
+    setEditText(sizeCombo_, std::to_wstring(previewSizePt_));
 
     ShowWindow(hwnd_, SW_SHOW);
     setFocusItem(fontdialog_metrics::FocusFontEdit, false);
@@ -306,19 +369,15 @@ bool FontDialog::showModal(HWND owner, FontSelection& sel) {
     }
     if (fontEdit_) RemoveWindowSubclass(fontEdit_, FontEditSubclassProc, kEditSubclassId);
     if (sizeEdit_) RemoveWindowSubclass(sizeEdit_, FontEditSubclassProc, kEditSubclassId);
-    if (captured_ && GetCapture() == hwnd_) ReleaseCapture();
-    captured_ = false;
 
     if (hwnd_ && IsWindow(hwnd_)) {
         DestroyWindow(hwnd_);
     }
     hwnd_ = nullptr;
+    fontCombo_ = sizeCombo_ = nullptr;
     fontEdit_ = sizeEdit_ = nullptr;
-    fontList_.destroy();
-    sizeList_.destroy();
     if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
     if (bodyFont_) { DeleteObject(bodyFont_); bodyFont_ = nullptr; }
-    if (editBkBrush_) { DeleteObject(editBkBrush_); editBkBrush_ = nullptr; }
     previewFont_.reset(nullptr);
     EnableWindow(owner_, TRUE);
     SetActiveWindow(owner_);
@@ -368,24 +427,19 @@ void FontDialog::buildLayout() {
     const int padH = S(m::PaddingH);
     const int titleH = S(m::TitlePixelSize + 6);
     const int editH = S(m::EditHeight);
-    const int dropW = S(m::DropButtonWidth);
-    const int dropGap = S(m::DropButtonGap);
 
     header_ = {0, 0, width_, 1 + S(m::PaddingTop) + titleH};
     int y = header_.bottom + S(m::SectionSpacing);
 
-    // 字体行（标签 + 输入框 + ▼）
+    // 字体行（标签 + 组合框；矩形 = 标签列右缘 → 对话框右内边距。组合框窗口
+    // 总高含下拉区，未展开可见部分 = 编辑区行高，行距按此行高推进）
     fontLabel_ = {padH, y, padH + S(m::LabelWidth), y + editH};
-    fontEditRect_ = {padH + S(m::LabelWidth), y,
-                     width_ - padH - dropW - dropGap, y + editH};
-    fontDropRect_ = {fontEditRect_.right + dropGap, y, width_ - padH, y + editH};
+    fontComboRect_ = {padH + S(m::LabelWidth), y, width_ - padH, y + editH};
     y += editH + S(m::RowSpacing);
 
     // 大小行
     sizeLabel_ = {padH, y, padH + S(m::LabelWidth), y + editH};
-    sizeEditRect_ = {padH + S(m::LabelWidth), y,
-                     width_ - padH - dropW - dropGap, y + editH};
-    sizeDropRect_ = {sizeEditRect_.right + dropGap, y, width_ - padH, y + editH};
+    sizeComboRect_ = {padH + S(m::LabelWidth), y, width_ - padH, y + editH};
     y += editH + S(m::SectionSpacing);
 
     // 预览框
@@ -420,137 +474,69 @@ void FontDialog::buildLayout() {
 }
 
 // ---------------------------------------------------------------------------
-// 列表 / 预览联动
+// 组合框辅助 / 预览联动
 // ---------------------------------------------------------------------------
 
-DropdownList& FontDialog::listFor(OpenList which) {
-    return which == OpenList::Font ? fontList_ : sizeList_;
-}
-
-FontDialog::OpenList FontDialog::listForEdit(HWND edit) const {
-    return edit == fontEdit_ ? OpenList::Font : OpenList::Size;
-}
-
-void FontDialog::setEditText(HWND edit, const std::wstring& text) {
-    ++enChangeGuard_;  // 程序性写入不触发过滤/展开（EN_CHANGE 抑制）
-    SetWindowTextW(edit, text.c_str());
+void FontDialog::setEditText(HWND combo, const std::wstring& text) {
+    ++enChangeGuard_;  // 程序性写入不触发预览/展开（CBN_EDITCHANGE 抑制）
+    SetWindowTextW(combo, text.c_str());  // 组合框文本 = 内嵌编辑框文本
     --enChangeGuard_;
 }
 
-void FontDialog::applyFilter(OpenList which) {
-    const std::wstring text =
-        EditTextContent(which == OpenList::Font ? fontEdit_ : sizeEdit_);
-    const std::vector<std::wstring>& source =
-        which == OpenList::Font ? families_ : SizePresets();
-    std::vector<std::wstring> filtered;
-    filtered.reserve(source.size());
-    for (const std::wstring& item : source) {
-        if (ContainsNoCase(item, text)) filtered.push_back(item);
-    }
-    if (filtered.empty()) {
-        // 无匹配：不展开/自动收起（空列表展开无意义；Enter 直达确定校验——
-        // 未安装族名路径 TC-037 的口径）
-        hideList();
-        return;
-    }
-    DropdownList& list = listFor(which);
-    list.setItems(std::move(filtered));
-    list.setSelected(0);  // 过滤后首项高亮
-    openDropdown(which);
-    previewFromSelection();
+void FontDialog::layoutCombo(HWND combo, const RECT& r) {
+    if (!combo) return;
+    // 先设几何后设行高：本机实测 SetWindowPos 会让组合框按当前字体重算编辑区
+    // 行高（重置此前 CB_SETITEMHEIGHT(-1) 的值），行高设置必须落在其后；下拉
+    // 可见行数经 CB_SETMINVISIBLE 声明（系统按 行数 × 列表行高 定下拉列表高）
+    SetWindowPos(combo, nullptr, r.left, r.top, r.right - r.left,
+                 ComboTotalHeight(dpi_), SWP_NOZORDER | SWP_NOACTIVATE);
+    SendMessageW(combo, CB_SETMINVISIBLE, fontdialog_metrics::DropdownRows, 0);
+    SendMessageW(combo, CB_SETITEMHEIGHT, 0,
+                 Scale(fontdialog_metrics::DropdownRowHeight, dpi_));
+    SendMessageW(combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1),
+                 Scale(fontdialog_metrics::EditHeight, dpi_));
 }
 
-void FontDialog::expandList(OpenList which) {
-    // ↑/↓/▼ 展开 = 完整列表（浏览全部项）+ 高亮当前输入对应项（不区分大小写
-    // 全等；无匹配保持首项）——过滤仅由输入（EN_CHANGE）触发，两条路径正交
-    DropdownList& list = listFor(which);
-    const std::vector<std::wstring>& source =
-        which == OpenList::Font ? families_ : SizePresets();
-    list.setItems(source);
-    list.setSelected(0);
-    openDropdown(which);
-    const std::wstring text =
-        EditTextContent(which == OpenList::Font ? fontEdit_ : sizeEdit_);
-    for (int i = 0; i < list.itemCount(); ++i) {
-        if (_wcsicmp(list.itemAt(i).c_str(), text.c_str()) == 0) {
-            list.setSelected(i);
-            break;
+void FontDialog::collapseDropdowns() {
+    for (HWND combo : {fontCombo_, sizeCombo_}) {
+        if (combo && IsWindow(combo) && SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)) {
+            SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
         }
     }
-    previewFromSelection();
 }
 
-void FontDialog::openDropdown(OpenList which) {
-    if (!hwnd_) return;
-    if (openList_ != OpenList::None && openList_ != which) hideList();  // 互斥
-    const RECT& editRect = which == OpenList::Font ? fontEditRect_ : sizeEditRect_;
-    // 可见行数 = min(项数, 客户区剩余高度可容纳行数, 10)（ComputeVisibleRows）
-    RECT rc{};
-    GetClientRect(hwnd_, &rc);
-    const int rowH = Scale(dropdownlist_metrics::RowHeight, dpi_);
-    const int top = editRect.bottom + Scale(fontdialog_metrics::ListGap, dpi_);
-    const int avail = rc.bottom - top;
-    const int rows = std::max(
-        1, ComputeVisibleRows(rowH, avail, dropdownlist_metrics::MaxVisibleRows));
-    const int right = width_ - Scale(fontdialog_metrics::PaddingH, dpi_);
-    openListRect_ = {editRect.left, top, right, top + rows * rowH};
-    listFor(which).setFont(bodyFont_);
-    listFor(which).show(openListRect_);
-    openList_ = which;
-    // 展开期间对话框自身捕获：列表外按下 = 收起并吞掉（命中矩形则转发列表）
-    if (!captured_) {
-        SetCapture(hwnd_);
-        captured_ = GetCapture() == hwnd_;
-    }
-    InvalidateRect(hwnd_, nullptr, FALSE);  // ▼ 按钮展开态刷新
-}
-
-void FontDialog::hideList() {
-    if (openList_ == OpenList::None) return;
-    listFor(openList_).hide();
-    openList_ = OpenList::None;
-    forwardedPress_ = false;
-    if (captured_ && GetCapture() == hwnd_) ReleaseCapture();
-    captured_ = false;
-    previewFromText();  // 预览回退输入框当前值
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
-void FontDialog::commitList(OpenList which) {
-    DropdownList& list = listFor(which);
-    const int idx = list.selected();
-    if (idx >= 0) {
-        // 提交高亮项到输入框（抑制 EN_CHANGE：收起状态不被过滤逻辑重开）
-        setEditText(which == OpenList::Font ? fontEdit_ : sizeEdit_, list.itemAt(idx));
-    }
-    hideList();  // 预览回退输入框当前值（= 提交值）
-}
-
-void FontDialog::previewFromSelection() {
-    if (openList_ == OpenList::Font) {
-        const int idx = fontList_.selected();
-        if (idx >= 0) previewFamily_ = fontList_.itemAt(idx);
-    } else if (openList_ == OpenList::Size) {
-        const int idx = sizeList_.selected();
-        if (idx >= 0) {
-            int v = 0;
-            std::wstring err;
-            if (ParseFontSize(sizeList_.itemAt(idx), v, err)) previewSizePt_ = v;
-        }
-    } else {
-        return;  // 无展开不改预览（回退由 hideList → previewFromText 处理）
-    }
+void FontDialog::previewFromEdits() {
+    // 未安装族名 GDI 按名称映射兜底（确定时才校验并报错）
+    const std::wstring fam = WindowTextContent(fontCombo_);
+    if (!fam.empty()) previewFamily_ = fam;
+    int v = 0;
+    std::wstring err;
+    if (ParseFontSize(WindowTextContent(sizeCombo_), v, err)) previewSizePt_ = v;
     rebuildPreviewFont();
     if (hwnd_) InvalidateRect(hwnd_, &previewRect_, FALSE);
 }
 
-void FontDialog::previewFromText() {
-    // 未安装族名 GDI 按名称映射兜底（确定时才校验并报错）
-    const std::wstring fam = EditTextContent(fontEdit_);
-    if (!fam.empty()) previewFamily_ = fam;
-    int v = 0;
-    std::wstring err;
-    if (ParseFontSize(EditTextContent(sizeEdit_), v, err)) previewSizePt_ = v;
+void FontDialog::previewFromSelection(HWND combo) {
+    const int idx = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
+    if (idx < 0) return;
+    const int len = static_cast<int>(SendMessageW(combo, CB_GETLBTEXTLEN,
+                                                  static_cast<WPARAM>(idx), 0));
+    if (len < 0 || len > 1024) return;
+    std::wstring text(static_cast<std::size_t>(len) + 1, L'\0');
+    const int copied = static_cast<int>(SendMessageW(
+        combo, CB_GETLBTEXT, static_cast<WPARAM>(idx),
+        reinterpret_cast<LPARAM>(text.data())));
+    if (copied < 0) return;
+    text.resize(static_cast<std::size_t>(copied));
+    if (combo == fontCombo_) {
+        previewFamily_ = text;
+    } else if (combo == sizeCombo_) {
+        int v = 0;
+        std::wstring err;
+        if (ParseFontSize(text, v, err)) previewSizePt_ = v;
+    } else {
+        return;  // 非本对话框控件（防御）
+    }
     rebuildPreviewFont();
     if (hwnd_) InvalidateRect(hwnd_, &previewRect_, FALSE);
 }
@@ -564,42 +550,29 @@ void FontDialog::rebuildPreviewFont() {
                                    DEFAULT_PITCH | FF_DONTCARE, previewFamily_.c_str()));
 }
 
-bool FontDialog::forwardWheelToOpenList(int delta) {
-    if (openList_ == OpenList::None) return false;
-    listFor(openList_).onWheel(delta);
-    return true;
-}
-
-void FontDialog::forwardToList(UINT msg, WPARAM wp, LPARAM lp) {
-    if (openList_ == OpenList::None) return;
-    POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-    pt.x -= openListRect_.left;
-    pt.y -= openListRect_.top;
-    SendMessageW(listFor(openList_).hwndForTest(), msg, wp, MAKELPARAM(pt.x, pt.y));
-}
-
 // ---------------------------------------------------------------------------
 // 动作与校验
 // ---------------------------------------------------------------------------
 
 void FontDialog::accept() {
-    // 校验顺序：字体 → 大小（与「焦点回首个非法框」口径一致）
-    const std::wstring famText = EditTextContent(fontEdit_);
+    // 校验顺序：字体 → 大小（与「焦点回首个非法框」口径一致）；文本取组合框
+    //（GetWindowText 等价于内嵌编辑框文本）
+    const std::wstring famText = WindowTextContent(fontCombo_);
     const std::optional<std::wstring> canonical = CanonicalFontFamily(famText);
     if (!canonical) {
         statusText_ = L"字体「" + famText + L"」未安装，请从列表中选择";
         statusIsError_ = true;
-        hideList();
+        collapseDropdowns();  // 防御：收起可能仍展开的下拉
         setFocusItem(fontdialog_metrics::FocusFontEdit, false);
         if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
     int size = 0;
     std::wstring err;
-    if (!ParseFontSize(EditTextContent(sizeEdit_), size, err)) {
+    if (!ParseFontSize(WindowTextContent(sizeCombo_), size, err)) {
         statusText_ = err;
         statusIsError_ = true;
-        hideList();
+        collapseDropdowns();
         setFocusItem(fontdialog_metrics::FocusSizeEdit, false);
         if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         return;
@@ -627,10 +600,10 @@ void FontDialog::activateButton(int idx) {
 void FontDialog::setFocusItem(int idx, bool showVisual) {
     focusItem_ = idx;
     focusVisible_ = showVisual;
-    if (idx == fontdialog_metrics::FocusFontEdit && fontEdit_) {
-        SetFocus(fontEdit_);
-    } else if (idx == fontdialog_metrics::FocusSizeEdit && sizeEdit_) {
-        SetFocus(sizeEdit_);
+    if (idx == fontdialog_metrics::FocusFontEdit && fontCombo_) {
+        SetFocus(fontCombo_);  // 组合框自行把焦点交给内嵌编辑框
+    } else if (idx == fontdialog_metrics::FocusSizeEdit && sizeCombo_) {
+        SetFocus(sizeCombo_);
     } else if (hwnd_) {
         SetFocus(hwnd_);  // 按钮为虚拟焦点（对话框窗口持有键盘焦点）
     }
@@ -638,7 +611,7 @@ void FontDialog::setFocusItem(int idx, bool showVisual) {
 }
 
 void FontDialog::moveFocus(int delta) {
-    // 0/1 输入框、2/3 按钮；循环：字体框 → 大小框 → 确定 → 取消
+    // 0/1 组合框、2/3 按钮；循环：字体框 → 大小框 → 确定 → 取消
     int next = focusItem_ + delta;
     if (next < fontdialog_metrics::FocusFontEdit) next = fontdialog_metrics::FocusCancel;
     if (next > fontdialog_metrics::FocusCancel) next = fontdialog_metrics::FocusFontEdit;
@@ -646,104 +619,142 @@ void FontDialog::moveFocus(int delta) {
 }
 
 // ---------------------------------------------------------------------------
-// EDIT 子类化键动作
+// 内嵌编辑框子类化
 // ---------------------------------------------------------------------------
 
-void FontDialog::onEditVertical(bool isFontEdit, int delta) {
-    const OpenList which = isFontEdit ? OpenList::Font : OpenList::Size;
-    if (openList_ == which) {
-        listFor(which).moveSelection(delta);  // 已展开：移动高亮（钳制）
-    } else {
-        expandList(which);  // 未展开：展开并高亮当前输入对应项
-    }
-}
-
-void FontDialog::onEditEnter(bool isFontEdit) {
-    const OpenList which = isFontEdit ? OpenList::Font : OpenList::Size;
-    if (openList_ == which) {
-        commitList(which);  // 列表展开 = 提交高亮项并收起（对话框不关）
-    } else {
-        accept();  // 列表收起 = 确定
-    }
-}
-
-void FontDialog::onEditEscape() {
-    if (openList_ != OpenList::None) {
-        hideList();  // 仅收起列表（对话框不关）
-    } else {
-        close();  // 取消
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 窗口过程
-// ---------------------------------------------------------------------------
-
-// EDIT 子类化（ui 命名空间可见性经由类 friend 声明）：↑/↓/Enter/Esc/Tab 与
-// PgUp/PgDn/Home/End（列表展开时）拦截转发对话框动作；其余按键（含 IME/编辑
-// 行为）透传原生。
+// 内嵌编辑框子类化（ui 命名空间可见性经由类 friend 声明）：拦截流转键——
+// Enter/Esc/Tab 与收起态 ↑↓——以及可打印字符/退格的 WM_CHAR（键入文本维护 +
+// CB_FINDSTRING 系统前缀定位，见 onEditChar：原生展开态自动补全会把匹配项
+// 整词填入并全选，实测逐字键入 "Con" 时第二个字符会把已补全文本整段替换成
+// 单字符、前缀串无法成立）；展开态 ↑↓ 与 PgUp/PgDn/Home/End、滚轮、鼠标全部
+// 放行原生（系统列表导航/捕获）。其余按键与控制字符透传原生。
 LRESULT CALLBACK FontEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                       UINT_PTR /*id*/, DWORD_PTR ref) {
-    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+    if (msg == WM_CHAR) {
+        const wchar_t ch = static_cast<wchar_t>(wp);
+        if (ch == L'\r' || ch == L'\t' || ch == L'\x1b') {
+            return 1;  // Enter/Tab/Esc 的字符消息：键动作已在 WM_KEYDOWN 拦截
+        }
+        auto* self = reinterpret_cast<FontDialog*>(ref);
+        if (self && (ch == L'\b' || ch >= L' ')) {
+            self->onEditChar(hwnd, ch);
+            return 1;
+        }
+        // 其余控制字符透传（编辑框忽略，不影响文本）
+    } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         auto* self = reinterpret_cast<FontDialog*>(ref);
         if (self) {
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            const bool isFont = hwnd == self->fontEdit_;
+            const HWND combo = hwnd == self->fontEdit_ ? self->fontCombo_ : self->sizeCombo_;
+            const bool dropped = combo && SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) != 0;
             switch (wp) {
             case VK_RETURN:
-                self->onEditEnter(isFont);
+                // 展开 = 收起高亮（对话框不关）；收起 = 确定校验
+                if (dropped) SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
+                else self->accept();
                 return 1;
             case VK_ESCAPE:
-                self->onEditEscape();
+                // 展开 = 仅收起；收起 = 取消
+                if (dropped) SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
+                else self->close();
                 return 1;
             case VK_TAB:
-                self->hideList();  // Tab 收起列表并流转
+                // 收起并循环流转焦点
+                if (dropped) SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
                 self->moveFocus(shift ? -1 : 1);
                 return 1;
-            case VK_UP:
-                self->onEditVertical(isFont, -1);
-                return 1;
             case VK_DOWN:
-                self->onEditVertical(isFont, +1);
-                return 1;
-            case VK_PRIOR:  // 列表展开时作用于列表；收起时放行 EDIT 原生行为
-                if (self->openList_ != FontDialog::OpenList::None) {
-                    self->listFor(self->openList_).pageMove(-1);
-                    return 1;
-                }
-                break;
-            case VK_NEXT:
-                if (self->openList_ != FontDialog::OpenList::None) {
-                    self->listFor(self->openList_).pageMove(+1);
-                    return 1;
-                }
-                break;
-            case VK_HOME:
-                if (self->openList_ != FontDialog::OpenList::None) {
-                    self->listFor(self->openList_).moveToEnd(true);
-                    return 1;
-                }
-                break;
-            case VK_END:
-                if (self->openList_ != FontDialog::OpenList::None) {
-                    self->listFor(self->openList_).moveToEnd(false);
+            case VK_UP:
+                // 收起态 = 展开并吞掉（系统把焦点/导航交给下拉）；展开态放行
+                // 原生（系统移动列表高亮）
+                if (!dropped) {
+                    SendMessageW(combo, CB_SHOWDROPDOWN, TRUE, 0);
                     return 1;
                 }
                 break;
             default:
-                break;
+                break;  // PgUp/PgDn/Home/End 及其余按键全部放行原生
             }
-        }
-    } else if (msg == WM_MOUSEWHEEL) {
-        // 滚轮第一路：焦点在 EDIT 时转发展开列表（3 行/格；第二路为列表
-        // 窗口 WM_MOUSEWHEEL 自处理）
-        auto* self = reinterpret_cast<FontDialog*>(ref);
-        if (self && self->openList_ != FontDialog::OpenList::None) {
-            self->listFor(self->openList_).onWheel(GET_WHEEL_DELTA_WPARAM(wp));
-            return 1;
         }
     }
     return DefSubclassProc(hwnd, msg, wp, lp);
+}
+// ---------------------------------------------------------------------------
+// 内嵌编辑框键入（WM_CHAR 拦截路径）
+// ---------------------------------------------------------------------------
+
+// 可打印字符/退格的键入处理：在编辑区当前文本上维护插入/替换/退格（选区与
+// 光标经 EM_GETSEL/EM_SETSEL），再用 CB_FINDSTRING 做系统前缀定位——只移动
+// 列表高亮（CB_SETCURSEL），不过滤列表项、不改键入文本（与需求「系统前缀
+// 匹配、不再子串过滤」一致；对比原生行为：展开态自动补全把匹配项整词填入并
+// 全选，逐字键入的前缀串无法成立，故此路径自管理文本）。仅此键入字符路径
+// 保持旧下拉口径：有匹配 → DEC-020 自动展开显示定位高亮；无匹配 → 不展开/
+// 自动收起。粘贴/剪切/Del/撤销/IME 等非键入路径（CBN_EDITCHANGE）仅按编辑
+// 区文本刷新预览、不动展开状态——展开时系统会把编辑区文本重同步为高亮项
+//（实测），自动展开会覆盖粘贴内容并干扰 IME 组合。程序性写回经
+// enChangeGuard_ 抑制 CBN_EDITCHANGE（预览由本函数经 previewFromSelection
+// 直出到高亮项拼写，避免按未安装前缀兜底）。
+void FontDialog::onEditChar(HWND edit, wchar_t ch) {
+    const HWND combo = edit == fontEdit_ ? fontCombo_ : sizeCombo_;
+    if (!combo || !IsWindow(combo)) return;
+    const std::wstring text = WindowTextContent(combo);
+    DWORD start = 0, end = 0;
+    SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start),
+                 reinterpret_cast<LPARAM>(&end));
+    start = std::min<DWORD>(start, static_cast<DWORD>(text.size()));
+    end = std::min<DWORD>(end, static_cast<DWORD>(text.size()));
+    std::wstring next;
+    LONG caret = 0;
+    if (ch == L'\b') {
+        if (start != end) {
+            next = text.substr(0, start) + text.substr(end);
+            caret = static_cast<LONG>(start);
+        } else if (start > 0) {
+            next = text.substr(0, start - 1) + text.substr(start);
+            caret = static_cast<LONG>(start) - 1;
+        } else {
+            return;  // 行首退格：文本无变化，不触发键入路径
+        }
+    } else {
+        next = text.substr(0, start) + std::wstring(1, ch) + text.substr(end);
+        caret = static_cast<LONG>(start) + 1;
+    }
+    const bool droppedBefore =
+        SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) != 0;
+    // 写回键入文本并复位光标（guard 抑制 CBN_EDITCHANGE；组合框内部对
+    // EN_CHANGE 的自动补全若触发，会在下方定位后回写键入文本复位）
+    setEditText(combo, next);
+    SendMessageW(edit, EM_SETSEL, caret, caret);
+    // 系统前缀定位（CB_FINDSTRING 不区分大小写、只定位不改文本）
+    const int idx = next.empty()
+        ? -1
+        : static_cast<int>(SendMessageW(combo, CB_FINDSTRING,
+                                        static_cast<WPARAM>(-1),
+                                        reinterpret_cast<LPARAM>(next.c_str())));
+    if (idx >= 0) {
+        ++enChangeGuard_;  // CB_SETCURSEL 回写编辑区文本的 EN_CHANGE 抑制（防御）
+        SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(idx), 0);
+        --enChangeGuard_;
+        if (WindowTextContent(combo) != next) {
+            // CB_SETCURSEL 把匹配项文本写进了编辑区：复位为键入文本（保持逐字
+            // 键入流，实测行为见 FontEditSubclassProc 注释）
+            setEditText(combo, next);
+            SendMessageW(edit, EM_SETSEL, caret, caret);
+        }
+        previewFromSelection(combo);  // 预览随高亮项实时更新（枚举拼写）
+    }
+    // 展开收口：有匹配未展开 → 自动展开（DEC-020）；无匹配已展开 → 自动收起
+    //（空列表展开无意义，与旧过滤口径一致）。展开时系统会把编辑区文本重同步为
+    // 高亮项（整词全选，本机实测）——需再次复位为键入文本并恢复光标
+    if (!droppedBefore && idx >= 0) {
+        SendMessageW(combo, CB_SHOWDROPDOWN, TRUE, 0);
+        if (WindowTextContent(combo) != next) {
+            setEditText(combo, next);
+            SendMessageW(edit, EM_SETSEL, caret, caret);
+        }
+    } else if (droppedBefore && idx < 0) {
+        SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
+    }
 }
 
 LRESULT CALLBACK FontDialog::DialogWndProc(HWND hwnd, UINT msg, WPARAM wp,
@@ -761,23 +772,32 @@ LRESULT FontDialog::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT:
         paint();
         return 0;
-    case WM_CTLCOLOREDIT: {
-        // EDIT 换肤：背景/文字色（主题）；边框/焦点环由父窗口 WM_PAINT 自绘
-        const HDC dc = reinterpret_cast<HDC>(wp);
-        SetBkColor(dc, ToColorRef(CurrentPalette().contentBackground));
-        SetTextColor(dc, ToColorRef(CurrentPalette().textPrimary));
-        if (editBkBrush_) return reinterpret_cast<LRESULT>(editBkBrush_);
-        return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
-    }
     case WM_COMMAND: {
-        // 输入过滤：EN_CHANGE（非程序性写入时）→ 按不区分大小写子串过滤并展开
-        if (enChangeGuard_ == 0 && HIWORD(wp) == EN_CHANGE) {
-            const int id = LOWORD(wp);
-            if (id == kFontEditId) {
-                applyFilter(OpenList::Font);
-            } else if (id == kSizeEditId) {
-                applyFilter(OpenList::Size);
+        // 原生组合框通知：CBN_EDITCHANGE(5) = 非 WM_CHAR 的编辑变化路径（粘贴/
+        // 剪切/Del/撤销/IME 组合串中间态；程序性写入经 enChangeGuard_ 抑制）→
+        // 仅按编辑区文本刷新预览、不自动展开——展开时系统会把编辑区文本重同步
+        // 为高亮项（实测，粘贴内容可能被旧高亮项覆盖），且展开会干扰 IME 组合；
+        // DEC-020 自动展开仅保留在 onEditChar 键入字符路径。CBN_SELCHANGE(1) =
+        // 列表高亮变化 → 预览按高亮项；CBN_DROPDOWN(7) = 即将展开 → 给系统下拉
+        // 列表窗口套深色主题；CBN_CLOSEUP(8) = 收起 → 无动作（编辑区文本已由
+        // 系统同步为高亮/取消项）
+        const int code = HIWORD(wp);
+        const HWND combo = reinterpret_cast<HWND>(lp);
+        switch (code) {
+        case CBN_EDITCHANGE:
+            if (enChangeGuard_ == 0) {
+                previewFromEdits();
             }
+            break;
+        case CBN_SELCHANGE:
+            previewFromSelection(combo);
+            break;
+        case CBN_DROPDOWN:
+            ApplyListDarkTheme(FindComboListWindow(combo));
+            break;
+        case CBN_CLOSEUP:
+        default:
+            break;
         }
         return 0;
     }
@@ -786,22 +806,10 @@ LRESULT FontDialog::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_MOUSEMOVE: {
         const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (captured_ && openList_ != OpenList::None) {
-            // 捕获期悬停转发列表：命中矩形内转发坐标更新列表 hover；
-            // 移出矩形仅清除列表悬停（不收起列表——收起由按下路径决定）
-            if (PtInRect(&openListRect_, pt)) {
-                forwardToList(WM_MOUSEMOVE, wp, lp);
-            } else {
-                SendMessageW(listFor(openList_).hwndForTest(), WM_MOUSELEAVE, 0, 0);
-            }
-            return 0;
-        }
-        int hover = -1;  // 2/3 按钮、4/5 ▼（与 focusItem 低两档同轴）
+        int hover = -1;  // 2/3 按钮（下拉/定位交互已全部交给系统组合框）
         for (int i = 0; i < m::ButtonCount; ++i) {
             if (PtInRect(&buttons_[i], pt)) hover = i + 2;
         }
-        if (PtInRect(&fontDropRect_, pt)) hover = 4;
-        if (PtInRect(&sizeDropRect_, pt)) hover = 5;
         if (hover != hoverItem_) {
             hoverItem_ = hover;
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -810,29 +818,6 @@ LRESULT FontDialog::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONDOWN: {
         const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (captured_ && openList_ != OpenList::None) {
-            // 列表展开期：命中列表矩形转发；否则收起并吞掉该次点击
-            //（不触发按钮、不改焦点项）
-            if (PtInRect(&openListRect_, pt)) {
-                forwardToList(WM_LBUTTONDOWN, wp, lp);
-                forwardedPress_ = true;
-            } else {
-                hideList();
-            }
-            return 0;
-        }
-        if (PtInRect(&fontDropRect_, pt)) {
-            pressedItem_ = 4;
-            SetCapture(hwnd_);
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return 0;
-        }
-        if (PtInRect(&sizeDropRect_, pt)) {
-            pressedItem_ = 5;
-            SetCapture(hwnd_);
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return 0;
-        }
         for (int i = 0; i < m::ButtonCount; ++i) {
             if (PtInRect(&buttons_[i], pt)) {
                 pressedItem_ = i + 2;
@@ -854,34 +839,8 @@ LRESULT FontDialog::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONUP: {
         const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (captured_ && openList_ != OpenList::None) {
-            // 捕获期按下在列表内的抬起转发（单击项提交由列表回调收口）
-            if (forwardedPress_ && PtInRect(&openListRect_, pt)) {
-                forwardToList(WM_LBUTTONUP, wp, lp);
-            }
-            forwardedPress_ = false;
-            return 0;
-        }
         if (dragging_) {
             endDrag();
-            return 0;
-        }
-        if (pressedItem_ >= 4) {  // ▼ 按钮：点击展开/收起
-            const int idx = pressedItem_ - 4;
-            pressedItem_ = -1;
-            ReleaseCapture();
-            const bool inDrop = (idx == 0 && PtInRect(&fontDropRect_, pt)) ||
-                                (idx == 1 && PtInRect(&sizeDropRect_, pt));
-            if (inDrop) {
-                const OpenList which = idx == 0 ? OpenList::Font : OpenList::Size;
-                if (openList_ == which) {
-                    hideList();
-                } else {
-                    expandList(which);
-                }
-            } else {
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
             return 0;
         }
         if (pressedItem_ >= 2) {
@@ -896,47 +855,26 @@ LRESULT FontDialog::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
-    case WM_MOUSEWHEEL: {
-        // 捕获期滚轮命中列表矩形 → 转发（焦点不在 EDIT 的兜底路径）
-        if (captured_ && openList_ != OpenList::None) {
-            const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            if (PtInRect(&openListRect_, pt)) {
-                forwardWheelToOpenList(GET_WHEEL_DELTA_WPARAM(wp));
-            }
-            return 0;
-        }
-        break;
-    }
     case WM_CAPTURECHANGED:
-        // 捕获被系统剥夺（如模态中切走应用再切回）：先清捕获/转发守卫，再收起
-        // 展开中的列表——展开态依赖「对话框持有捕获 + 列表外按下收起」的鼠标
-        // 路由前提，捕获丢失后空白点击不再收口，必须在此收列表（含预览回退）。
-        // hideList 的 ReleaseCapture 有 GetCapture()==hwnd_ 守卫：此时捕获已不
-        // 属于本窗口，不会再入本分支（无递归）。
+        // 捕获被系统剥夺（按钮按下/标题拖动中模态切走）：收口按钮/拖动状态即可；
+        // 下拉的鼠标捕获归系统下拉列表窗口（不经对话框），收起由系统自行处理
         if (dragging_) dragging_ = false;
         if (pressedItem_ >= 2) pressedItem_ = -1;
-        forwardedPress_ = false;
-        if (openList_ != OpenList::None) {
-            captured_ = false;  // 先清守卫：hideList 不再尝试 ReleaseCapture
-            hideList();
-        } else {
-            captured_ = false;
-        }
         return 0;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
         const UINT vk = static_cast<UINT>(wp);
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         if (vk == VK_ESCAPE) {
-            if (openList_ != OpenList::None) hideList();  // 防御（按钮焦点时列表应已收起）
-            else close();
+            collapseDropdowns();  // 防御（按钮焦点时下拉应已被系统收起）
+            close();
         } else if (vk == VK_RETURN) {
             if (focusItem_ >= m::FocusOk) activateButton(focusItem_ - m::FocusOk);
-            else accept();  // 防御路径（键盘焦点正常在 EDIT 子类化内拦截）
+            else accept();  // 防御路径（键盘焦点正常在内嵌编辑框子类化内拦截）
         } else if (vk == VK_SPACE) {
             if (focusItem_ >= m::FocusOk) activateButton(focusItem_ - m::FocusOk);
         } else if (vk == VK_TAB) {
-            hideList();
+            collapseDropdowns();
             moveFocus(shift ? -1 : 1);
         }
         return 0;
@@ -948,10 +886,10 @@ LRESULT FontDialog::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_ACTIVATEAPP:
         if (wp == 0) {
-            // 应用失活：结束拖动并收起展开中的列表（恢复激活时无额外动作，
-            // 列表状态即收起后的干净态）
+            // 应用失活：结束拖动并收起展开中的下拉（恢复激活时无额外动作，
+            // 状态即收起后的干净态）
             if (dragging_) endDrag();
-            hideList();
+            collapseDropdowns();
         }
         return 0;
     case WM_DESTROY:
@@ -970,10 +908,10 @@ LRESULT FontDialog::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 void FontDialog::handleDpiChanged(UINT newDpi) {
     if (newDpi == 0) newDpi = 96;
-    // 展开中的列表在 DPI 变化时收起（几何失效；预览随新 DPI 重建）
-    hideList();
+    // 展开中的下拉在 DPI 变化时收起（几何失效；预览随新 DPI 重建）
+    collapseDropdowns();
     dpi_ = newDpi;
-    // 重建标题/正文字体（EDIT 与列表沿用正文字体；预览字体按新 DPI 重建）
+    // 重建标题/正文字体（组合框沿用正文字体；预览字体按新 DPI 重建）
     if (titleFont_) DeleteObject(titleFont_);
     if (bodyFont_) DeleteObject(bodyFont_);
     titleFont_ = CreateFontW(-Scale(fontdialog_metrics::TitlePixelSize, dpi_), 0,
@@ -984,26 +922,14 @@ void FontDialog::handleDpiChanged(UINT newDpi) {
                             0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    SendMessageW(fontEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont_), TRUE);
-    SendMessageW(sizeEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont_), TRUE);
-    fontList_.setFont(bodyFont_);
-    sizeList_.setFont(bodyFont_);
+    SendMessageW(fontCombo_, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont_), TRUE);
+    SendMessageW(sizeCombo_, WM_SETFONT, reinterpret_cast<WPARAM>(bodyFont_), TRUE);
     rebuildPreviewFont();
 
     buildLayout();
-    // EDIT 重排（创建时同款 1px 内缩）
-    if (fontEdit_) {
-        SetWindowPos(fontEdit_, nullptr, fontEditRect_.left + 1, fontEditRect_.top + 1,
-                     fontEditRect_.right - fontEditRect_.left - 2,
-                     fontEditRect_.bottom - fontEditRect_.top - 2,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-    if (sizeEdit_) {
-        SetWindowPos(sizeEdit_, nullptr, sizeEditRect_.left + 1, sizeEditRect_.top + 1,
-                     sizeEditRect_.right - sizeEditRect_.left - 2,
-                     sizeEditRect_.bottom - sizeEditRect_.top - 2,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-    }
+    // 组合框重排（行高与几何随新 DPI）
+    layoutCombo(fontCombo_, fontComboRect_);
+    layoutCombo(sizeCombo_, sizeComboRect_);
     if (hwnd_) {
         SetWindowPos(hwnd_, nullptr, 0, 0, width_, height_,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1020,35 +946,41 @@ RECT FontDialog::buttonRectForTest(int index) const {
     return buttons_[index];
 }
 
+HWND FontDialog::droppedComboForTest() const {
+    for (HWND combo : {fontCombo_, sizeCombo_}) {
+        if (combo && IsWindow(combo) && SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)) {
+            return combo;
+        }
+    }
+    return nullptr;
+}
+
 bool FontDialog::listVisibleForTest() const {
-    return openList_ != OpenList::None;
+    return droppedComboForTest() != nullptr;
 }
 
 int FontDialog::listSelectedForTest() const {
-    switch (openList_) {
-    case OpenList::Font: return fontList_.selected();
-    case OpenList::Size: return sizeList_.selected();
-    case OpenList::None: break;
-    }
-    return -1;
+    const HWND combo = droppedComboForTest();
+    return combo ? static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0)) : -1;
 }
 
 int FontDialog::listItemCountForTest() const {
-    switch (openList_) {
-    case OpenList::Font: return fontList_.itemCount();
-    case OpenList::Size: return sizeList_.itemCount();
-    case OpenList::None: break;
-    }
-    return -1;
+    const HWND combo = droppedComboForTest();
+    return combo ? static_cast<int>(SendMessageW(combo, CB_GETCOUNT, 0, 0)) : -1;
 }
 
 std::wstring FontDialog::listItemForTest(int index) const {
-    switch (openList_) {
-    case OpenList::Font: return fontList_.itemAt(index);
-    case OpenList::Size: return sizeList_.itemAt(index);
-    case OpenList::None: break;
-    }
-    return {};
+    const HWND combo = droppedComboForTest();
+    if (!combo || index < 0) return {};
+    const int len = static_cast<int>(SendMessageW(
+        combo, CB_GETLBTEXTLEN, static_cast<WPARAM>(index), 0));
+    if (len < 0) return {};
+    std::wstring text(static_cast<std::size_t>(len) + 1, L'\0');
+    const int copied = static_cast<int>(SendMessageW(
+        combo, CB_GETLBTEXT, static_cast<WPARAM>(index),
+        reinterpret_cast<LPARAM>(text.data())));
+    text.resize(copied < 0 ? 0 : static_cast<std::size_t>(copied));
+    return text;
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,47 +1022,11 @@ void FontDialog::paint() {
     SelectObject(mem, bodyFont_);
     const int focusRing = Scale(2, dpi_);
 
-    // 输入框外圈：边框（border）/焦点环（accent）
-    const auto drawEditFrame = [&](const RECT& r, bool focused) {
-        HPEN pen = CreatePen(PS_SOLID, focused ? focusRing : 1,
-                             ToColorRef(focused ? pal.accent : pal.border));
-        const HGDIOBJ oldPen = SelectObject(mem, pen);
-        const HGDIOBJ oldBrush = SelectObject(mem, GetStockObject(NULL_BRUSH));
-        Rectangle(mem, r.left, r.top, r.right, r.bottom);
-        SelectObject(mem, oldBrush);
-        SelectObject(mem, oldPen);
-        DeleteObject(pen);
-    };
-    drawEditFrame(fontEditRect_, focusItem_ == m::FocusFontEdit);
-    drawEditFrame(sizeEditRect_, focusItem_ == m::FocusSizeEdit);
-
-    // 行标签
+    // 行标签（输入框边框/焦点环由原生组合框按系统主题自绘）
     SetTextColor(mem, ToColorRef(pal.textSecondary));
     RECT l1 = fontLabel_, l2 = sizeLabel_;
     DrawTextW(mem, L"字体：", -1, &l1, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
     DrawTextW(mem, L"大小：", -1, &l2, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
-
-    // ▼ 按钮（hover/pressed 叠加 + 三角字形；展开态视为按下）
-    const auto drawDrop = [&](const RECT& r, int hoverIdx, OpenList which) {
-        const bool hovered = hoverItem_ == hoverIdx;
-        const bool pressed = pressedItem_ == hoverIdx || openList_ == which;
-        uint32_t fill = pal.contentBackground;
-        if (pressed) fill = BlendOver(pal.contentBackground, pal.pressed);
-        else if (hovered) fill = BlendOver(pal.contentBackground, pal.hover);
-        HBRUSH fb = CreateSolidBrush(ToColorRef(fill));
-        FillRect(mem, &r, fb);
-        DeleteObject(fb);
-        HPEN pen = CreatePen(PS_SOLID, 1, ToColorRef(pal.border));
-        const HGDIOBJ oldPen = SelectObject(mem, pen);
-        const HGDIOBJ oldBrush = SelectObject(mem, GetStockObject(NULL_BRUSH));
-        Rectangle(mem, r.left, r.top, r.right, r.bottom);
-        SelectObject(mem, oldBrush);
-        SelectObject(mem, oldPen);
-        DeleteObject(pen);
-        drawDropGlyph(mem, r, ToColorRef(pal.textSecondary));
-    };
-    drawDrop(fontDropRect_, 4, OpenList::Font);
-    drawDrop(sizeDropRect_, 5, OpenList::Size);
 
     // 预览框：1px border 环 + 两行示例文本（按当前族名/字号；超宽裁剪不滚动）
     {

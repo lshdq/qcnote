@@ -220,7 +220,6 @@ add_executable(qcnote WIN32
     src/ui/searchdialog.cpp
     src/ui/numberingdialog.cpp
     src/ui/fontdialog.cpp
-    src/ui/dropdownlist.cpp
     src/editor/scintillaedit.cpp
     src/editor/multicursorcontroller.cpp
     src/editor/searchcontroller.cpp
@@ -323,12 +322,12 @@ set_tests_properties(core PROPERTIES ENVIRONMENT
 #（comctl32）、dialog 依赖 dwmapi（DWMWCP 圆角 + theme.cpp 的 DWM 暗色联动）；
 # toolbar 依赖 theme/tooltip/commands.h（头文件即用）与 gdiplus（F2 图标
 # GDI+ 路径；单测经真实弹出窗口宿主驱动 attach/交互）；
-# 字体设置：dropdownlist/fontdialog（编辑区字体对话框 + 其下拉列表组件）。
+# 字体设置：fontdialog（编辑区字体对话框，字体/大小为原生组合框）。
 add_executable(test_ui tests/test_ui.cpp tests/test_manifest.rc
                            src/ui/theme.cpp src/ui/titlebar.cpp
                            src/ui/statusbar.cpp src/ui/tooltip.cpp src/ui/dialog.cpp
                            src/ui/searchdialog.cpp src/ui/numberingdialog.cpp
-                           src/ui/fontdialog.cpp src/ui/dropdownlist.cpp
+                           src/ui/fontdialog.cpp
                            src/ui/toolbar.cpp)
 target_compile_options(test_ui PRIVATE /std:c++latest /utf-8)
 # NOMINMAX：statusbar/dialog 用 std::min/max；WINVER=Win10 同应用目标

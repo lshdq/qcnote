@@ -114,7 +114,7 @@
 #include "ui/mainmenu.h"
 #include "ui/menu.h"
 #include "ui/numberingdialog.h"
-#include "ui/fontdialog.h"  // 字体对话框（编辑区字体设置，需在 numberingdialog 后展开依赖 dropdownlist）
+#include "ui/fontdialog.h"  // 字体对话框（编辑区字体设置；需在 numberingdialog 之后包含）
 #include "ui/searchdialog.h"
 #include "ui/statusbar.h"
 #include "ui/tabs.h"

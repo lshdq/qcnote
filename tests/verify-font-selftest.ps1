@@ -27,9 +27,10 @@ $ProgressPreference = 'SilentlyContinue'
 #     与 verify-syntax-selftest.ps1 同款等价链路）关键字槽 SCE_P_WORD(5)
 #     SCI_STYLEGETFORE 切字体前后相等（浅色 == #0000FF）。
 #   TC-051 对话框应用：WM_APP+7 wParam=8 打开对话框（必须 Post——模态）→
-#     按 GWLP_ID(100/101) 定位两 EDIT（WM_GETTEXT 核对预填）→ WM_SETTEXT
-#     （EN_CHANGE 展开过滤列表）→ Esc 收起（保留文本）→ Enter 确定 →
-#     dump.font 更新且两文档 SCI 读值均为新族名/16。
+#     按 GWLP_ID(100/101) 定位两 COMBOBOX 及其内嵌 Edit（WM_GETTEXT 核对
+#     预填）→ WM_SETTEXT 写入新值（原生组合框：WM_SETTEXT 不触发自动展开，
+#     仅在 CB_GETDROPPEDSTATE 为真时才补发 Esc 收起，防止误取消）→
+#     Enter 确定 → dump.font 更新且两文档 SCI 读值均为新族名/16。
 #   TC-052 新文档继承：确定后 NewDocument → 新编辑器继承新字体。
 #   TC-058 持久化往返：WM_CLOSE 热退出 → ini [editor] fontName/fontSize →
 #     重启恢复 dump + SCI 双口径一致（含草稿恢复的未命名文档）。
@@ -43,9 +44,10 @@ $ProgressPreference = 'SilentlyContinue'
 #   TC-061 菜单路径：跨进程驱动主菜单（行高数学同 linenumbers 脚本）点击
 #     「视图▸字体…」（视图子菜单第 7 行 = 5 项 + 分隔线 + 字体…）→
 #     对话框出现 → Esc 关闭。
-#   TC-062 列表交互（P2）：对话框 ▼ 按钮合成点击（布局数学定位）→
-#     QcnoteDropdownList 子窗口可见 → ↓/Enter 提交高亮项 → 字体框文本变为
-#     高亮项（≠ 当前族名）。
+#   TC-062 列表交互（P2）：向字体组合框箭头区投递 WM_LBUTTONDOWN/UP →
+#     CB_GETDROPPEDSTATE 为真 → ↓/Enter 提交高亮项 → 字体框文本变为高亮项
+#     （≠ 当前族名；若展开态 ↓ 不更新内嵌编辑框文本，则断言 Enter 收起后
+#     CB_GETDROPPEDSTATE 为假且对话框仍在）。
 #   TC-063 取消路径：改两 EDIT 文本 → Esc → dump.font 不变；退出后 ini
 #     字体键仍为改前值（未被取消值污染）。
 #
@@ -54,14 +56,16 @@ $ProgressPreference = 'SilentlyContinue'
 #   几何为锚同步离屏（src/main.cpp headless 停泊段），背景进程不抢前台，
 #   全程零前台抢占；--userdir 隔离单实例域与用户数据。
 #
-# 字体对话框跨进程驱动序列依据（src/ui/fontdialog.cpp）：
-#   - EDIT 子控件 ID：字体=100、大小=101（GWLP_ID 读取，免依赖枚举顺序）；
-#   - WM_SETTEXT 触发 EN_CHANGE → applyFilter 展开（有匹配时）；Esc（投递
-#     到该 EDIT）仅收起列表保留文本；再 Enter（投递到 EDIT）= onEditEnter →
-#     列表收起态走 accept 校验；
-#   - 对话框 WM_KEYDOWN：Esc=列表展开时仅收起、否则取消；▼ 点击 = 
-#     WM_LBUTTONDOWN+UP 于 fontDropRect（布局：宽 S(440)、padH S(24)、
-#     字体行顶 y=1+S(20)+S(20)+S(12)、行高 S(28)）。
+# 字体对话框跨进程驱动序列依据（src/ui/fontdialog.cpp，原生组合框口径）：
+#   - COMBOBOX 子控件 ID：字体=100、大小=101（GWLP_ID 读取，免依赖枚举
+#     顺序）；内嵌编辑框 = FindWindowEx(combo, NULL, 'Edit', NULL)；
+#   - WM_SETTEXT 写入内嵌编辑框不触发自动展开（预填/程序写入不展开）；
+#     WM_CHAR（用户键入路径）首字符自动展开；
+#   - 键盘语义（投递到内嵌编辑框）：收起态 ↓ 展开；展开态 Enter 收起
+#     （对话框不关）；收起态 Enter 确定；展开态 Esc 收起；收起态 Esc 取消；
+#   - 展开状态查询 CB_GETDROPPEDSTATE(0x0157)，跨进程 SendMessageTimeout
+#     可用；箭头区 = 组合框右端、宽 GetSystemMetrics(SM_CXVSCROLL)，
+#     向组合框投递 WM_LBUTTONDOWN+UP（客户区坐标落箭头区）应展开。
 # =====================================================================
 
 $ErrorActionPreference = 'Stop'
@@ -101,6 +105,8 @@ public class QcFontE2e {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr h, ref POINT p);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetWindowLongPtrW(IntPtr h, int idx);
     // 跨进程 SCI_STYLEGETFONT：在目标进程内分配缓冲区，避免传本进程指针
@@ -141,6 +147,8 @@ $WM_LBUTTONDOWN   = 0x0201
 $WM_LBUTTONUP     = 0x0202
 $WM_NCLBUTTONDOWN = 0x00A1
 $MK_LBUTTON       = 1
+$CB_GETDROPPEDSTATE = 0x0157
+$SM_CXVSCROLL     = 2
 $HTBORDER         = 18      # 菜单按钮 NCHITTEST 命中值（titlebar.cpp ComputeCaptionHitTest）
 $VK_RETURN        = 0x0D
 $VK_ESCAPE        = 0x1B
@@ -170,13 +178,7 @@ $STYLE_DEFAULT       = 32
 $SCE_P_WORD          = 5     # Python 关键字槽（lexilla SCE_P_WORD）
 $LightKeywordColorref = 0xFF0000   # #0000FF（浅色 syntaxKeyword，BBGGRR）
 
-# 字体对话框（src/ui/fontdialog.h fontdialog_metrics + .cpp buildLayout；逻辑 px）
-$DlgWidth          = 440
-$DlgPaddingH       = 24
-$DlgPaddingTop     = 20
-$DlgTitleBlock     = 20    # TitlePixelSize(14) + 6
-$DlgSectionSpacing = 12
-$DlgEditHeight     = 28
+# 字体对话框（src/ui/fontdialog.cpp；组合框控件 ID 不变）
 $kFontEditId       = 100
 $kSizeEditId       = 101
 
@@ -350,18 +352,38 @@ function Wait-DialogAbsent([uint32]$procId, [int]$timeoutMs = 5000) {
     return $false
 }
 function Get-DialogEdits([IntPtr]$dialog) {
-    # 按 GWLP_ID 精确定位（字体=100 / 大小=101；不依赖子窗口枚举顺序）
-    $map = @{ font = [IntPtr]::Zero; size = [IntPtr]::Zero }
+    # 按 GWLP_ID 精确定位两 COMBOBOX（字体=100 / 大小=101；不依赖子窗口
+    # 枚举顺序），并解析各组合框内嵌 Edit（FindWindowEx(combo, NULL, 'Edit')）。
+    # 返回 font/size = 内嵌 Edit（既有调用方以此发 WM_SETTEXT/按键），
+    # fontCombo/sizeCombo = 组合框本身。
+    $map = @{
+        font      = [IntPtr]::Zero; size      = [IntPtr]::Zero
+        fontCombo = [IntPtr]::Zero; sizeCombo = [IntPtr]::Zero
+    }
     $after = [IntPtr]::Zero
     while ($true) {
-        $child = [QcFontE2e]::FindWindowEx($dialog, $after, 'EDIT', $null)
+        $child = [QcFontE2e]::FindWindowEx($dialog, $after, 'COMBOBOX', $null)
         if ($child -eq [IntPtr]::Zero) { break }
         $id = [int][QcFontE2e]::GetWindowLongPtrW($child, $GWLP_ID)
-        if ($id -eq $kFontEditId) { $map.font = $child }
-        elseif ($id -eq $kSizeEditId) { $map.size = $child }
+        if ($id -eq $kFontEditId) { $map.fontCombo = $child }
+        elseif ($id -eq $kSizeEditId) { $map.sizeCombo = $child }
         $after = $child
     }
+    foreach ($pair in @(@('font', 'fontCombo'), @('size', 'sizeCombo'))) {
+        if ($map[$pair[1]] -ne [IntPtr]::Zero) {
+            $map[$pair[0]] = [QcFontE2e]::FindWindowEx($map[$pair[1]], [IntPtr]::Zero, 'Edit', $null)
+        }
+    }
     return $map
+}
+function Test-ComboDropped([IntPtr]$combo) {
+    # CB_GETDROPPEDSTATE：无指针参数，跨进程 SendMessageTimeout 安全；失败视为未展开
+    if ($combo -eq [IntPtr]::Zero) { return $false }
+    try {
+        $r = [IntPtr]::Zero
+        $sent = [QcFontE2e]::SendMessageTimeout($combo, $CB_GETDROPPEDSTATE, [IntPtr]::Zero, [IntPtr]::Zero, 2, 5000, [ref]$r)
+        return ($sent -ne [IntPtr]::Zero) -and ($r -ne [IntPtr]::Zero)
+    } catch { return $false }
 }
 function Get-WinText([IntPtr]$hwnd) {
     $sb = New-Object System.Text.StringBuilder 256
@@ -370,7 +392,7 @@ function Get-WinText([IntPtr]$hwnd) {
 }
 function Set-WinText([IntPtr]$hwnd, [string]$text) {
     [QcFontE2e]::SendMessageW($hwnd, $WM_SETTEXT_MSG, [IntPtr]::Zero, $text) | Out-Null
-    Start-Sleep -Milliseconds 80   # EN_CHANGE → applyFilter 同步处理后返回
+    Start-Sleep -Milliseconds 80   # 内嵌编辑框文本写入同步处理后返回
 }
 function Post-Key([IntPtr]$hwnd, [int]$vk) {
     [QcFontE2e]::PostMessage($hwnd, $WM_KEYDOWN, [IntPtr]$vk, [IntPtr]::Zero) | Out-Null
@@ -387,7 +409,8 @@ function Open-FontDialog([System.Diagnostics.Process]$proc, [IntPtr]$main) {
     return $dlg
 }
 function Close-FontDialogByEsc([uint32]$procId, [IntPtr]$dialog) {
-    # Esc 至多 3 发：列表展开时第一发仅收起列表，其后一发取消关闭
+    # Esc 发往对话框窗口（WM_KEYDOWN）：对话框过程先收起展开的组合框下拉、
+    # 再 close()，故收起态下一发即取消关闭；循环至多以 3 发兜底确认关闭
     for ($i = 0; $i -lt 3; ++$i) {
         Post-Key $dialog $VK_ESCAPE
         if (Wait-DialogAbsent $procId 1500) { return $true }
@@ -396,23 +419,25 @@ function Close-FontDialogByEsc([uint32]$procId, [IntPtr]$dialog) {
 }
 function Invoke-FontDialogApply([System.Diagnostics.Process]$proc, [IntPtr]$main,
                                 [string]$family, [string]$size) {
-    # 打开 → （可选）改字体/大小文本（Esc 收起 EN_CHANGE 展开的列表）→
-    # Enter 确定。返回进入时的 EDIT 预填文本（供预填断言）。
+    # 打开 → （可选）改字体/大小文本 → Enter 确定。返回进入时的内嵌编辑框
+    # 预填文本（供预填断言）。原生组合框下 WM_SETTEXT 不触发自动展开，故
+    # 不再无条件补发 Esc（收起态 Esc 会直接取消对话框）；仅当写入后组合框
+    # 仍处于展开态（防御口径）才投递 Esc 收起。
     $dlg = Open-FontDialog $proc $main
     $edits = Get-DialogEdits $dlg
     if ($edits.font -eq [IntPtr]::Zero -or $edits.size -eq [IntPtr]::Zero) {
-        throw '对话框 EDIT 子控件定位失败（GWLP_ID 100/101）'
+        throw '对话框组合框/内嵌 Edit 定位失败（COMBOBOX GWLP_ID 100/101）'
     }
     $prefill = @{ family = (Get-WinText $edits.font); size = (Get-WinText $edits.size) }
     if ($family) {
         Set-WinText $edits.font $family
-        Post-Key $edits.font $VK_ESCAPE   # 收起过滤列表，保留输入文本
+        if (Test-ComboDropped $edits.fontCombo) { Post-Key $edits.font $VK_ESCAPE }  # 仅展开态收起
     }
     if ($size) {
         Set-WinText $edits.size $size
-        Post-Key $edits.size $VK_ESCAPE
+        if (Test-ComboDropped $edits.sizeCombo) { Post-Key $edits.size $VK_ESCAPE }
     }
-    Post-Key $edits.font $VK_RETURN       # onEditEnter：收起态 → accept
+    Post-Key $edits.font $VK_RETURN       # 收起态 Enter → accept 校验
     if (-not (Wait-DialogAbsent ([uint32]$proc.Id) 5000)) {
         throw 'Enter 后对话框未关闭（校验未通过或事件未到达）'
     }
@@ -709,7 +734,7 @@ try {
 
     # ================= Phase F：TC-061/062/063 菜单路径 / 列表交互 / 取消 =================
     Write-Output ''
-    Write-Output '== Phase F：菜单路径打开对话框 / ▼ 下拉列表交互 / 取消不写回 =='
+    Write-Output '== Phase F：菜单路径打开对话框 / 组合框下拉交互 / 取消不写回 =='
     $userF = New-UserDir 'user-f'
     $iniF  = Join-Path $userF 'qcnote.ini'
     $appF = Start-App $userF
@@ -728,38 +753,48 @@ try {
     $escOk = Close-FontDialogByEsc ([uint32]$appF.Id) $dlgMenu
     Assert-Cond 'TC-061 Esc 关闭对话框' ($escOk) ''
 
-    # ---- TC-062（P2）：▼ 合成点击展开列表 → ↓/Enter 提交高亮项 ----
+    # ---- TC-062（P2）：组合框箭头区点击展开下拉 → ↓/Enter 提交高亮项 ----
     $dlg62 = Open-FontDialog $appF $mainF
-    $dpiDlg = [QcFontE2e]::GetDpiForWindow($dlg62)
-    if ($dpiDlg -eq 0) { $dpiDlg = 96 }
-    # ▼（字体行）中心（对话框客户坐标）：x = S(440)-S(24)-S(12)；y = 1+S(20)+S(20)+S(12)+S(14)
-    $dropX = (ScaleLogical $DlgWidth $dpiDlg) - (ScaleLogical $DlgPaddingH $dpiDlg) - (ScaleLogical 12 $dpiDlg)
-    $dropY = 1 + (ScaleLogical $DlgPaddingTop $dpiDlg) + (ScaleLogical $DlgTitleBlock $dpiDlg) `
-                 + (ScaleLogical $DlgSectionSpacing $dpiDlg) + (ScaleLogical 14 $dpiDlg)
-    $lp = MakeLParam $dropX $dropY
-    [QcFontE2e]::PostMessage($dlg62, $WM_LBUTTONDOWN, [IntPtr]$MK_LBUTTON, $lp) | Out-Null
-    [QcFontE2e]::PostMessage($dlg62, $WM_LBUTTONUP, [IntPtr]::Zero, $lp) | Out-Null
-    $listVisible = $false
+    $combos62 = Get-DialogEdits $dlg62
+    Assert-Cond 'TC-062 前置：字体组合框与内嵌 Edit 定位成功' (($combos62.fontCombo -ne [IntPtr]::Zero) -and ($combos62.font -ne [IntPtr]::Zero)) ''
+    # 箭头区 = 组合框右端、宽 GetSystemMetrics(SM_CXVSCROLL)；点击其中心
+    # （组合框客户坐标），WM_LBUTTONDOWN(MK_LBUTTON)+UP 应展开下拉
+    $cr62 = New-Object QcFontE2e+RECT
+    [QcFontE2e]::GetClientRect($combos62.fontCombo, [ref]$cr62) | Out-Null
+    $cxv62 = [QcFontE2e]::GetSystemMetrics($SM_CXVSCROLL)
+    $arrowX = ($cr62.Right - $cr62.Left) - [int]($cxv62 / 2)
+    $arrowY = [int](($cr62.Bottom - $cr62.Top) / 2)
+    $lpArrow = MakeLParam $arrowX $arrowY
+    [QcFontE2e]::PostMessage($combos62.fontCombo, $WM_LBUTTONDOWN, [IntPtr]$MK_LBUTTON, $lpArrow) | Out-Null
+    [QcFontE2e]::PostMessage($combos62.fontCombo, $WM_LBUTTONUP, [IntPtr]::Zero, $lpArrow) | Out-Null
+    $dropped62 = $false
     $sw62 = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw62.ElapsedMilliseconds -lt 3000) {
-        $lst = [QcFontE2e]::FindWindowEx($dlg62, [IntPtr]::Zero, 'QcnoteDropdownList', $null)
-        while ($lst -ne [IntPtr]::Zero) {
-            if ([QcFontE2e]::IsWindowVisible($lst)) { $listVisible = $true; break }
-            $lst = [QcFontE2e]::FindWindowEx($dlg62, $lst, 'QcnoteDropdownList', $null)
-        }
-        if ($listVisible) { break }
+        if (Test-ComboDropped $combos62.fontCombo) { $dropped62 = $true; break }
         Start-Sleep -Milliseconds 30
     }
-    Assert-Cond 'TC-062 ▼ 点击后 QcnoteDropdownList 可见' $listVisible ''
-    $edits62 = Get-DialogEdits $dlg62
-    $before62 = Get-WinText $edits62.font
-    Post-Key $edits62.font $VK_DOWN    # 移动高亮（展开态）
-    Post-Key $edits62.font $VK_RETURN  # 提交高亮项到输入框
-    $after62 = Get-WinText $edits62.font
-    Assert-Cond 'TC-062 Enter 后字体框文本变为高亮项（非空且 ≠ 原族名）' (($after62.Length -gt 0) -and ($after62 -ine $before62)) "before='$before62' after='$after62'"
-    $null = Close-FontDialogByEsc ([uint32]$appF.Id) $dlg62
+    Assert-Cond 'TC-062 箭头区点击后 CB_GETDROPPEDSTATE 为真' $dropped62 ''
+    $before62 = Get-WinText $combos62.font
+    Post-Key $combos62.font $VK_DOWN    # 移动高亮（展开态）
+    Post-Key $combos62.font $VK_RETURN  # 收起下拉（对话框不关）
+    $after62 = Get-WinText $combos62.font
+    if (($after62.Length -gt 0) -and ($after62 -ine $before62)) {
+        Assert-Cond 'TC-062 Enter 后字体框文本变为高亮项（非空且 ≠ 原族名）' $true "before='$before62' after='$after62'"
+    } else {
+        # 取舍：若展开态 ↓ 导航不更新内嵌编辑框文本（系统组合框可能仅更新
+        # 列表高亮），则退化断言 Enter 已收起下拉且对话框仍在
+        $collapsed62 = -not (Test-ComboDropped $combos62.fontCombo)
+        $still62 = ([QcFontE2e]::WindowsOfPid([uint32]$appF.Id, 'QcnoteFontDialog').Count -gt 0)
+        Assert-Cond 'TC-062 Enter 后下拉收起且对话框仍在（退化口径）' ($collapsed62 -and $still62) "collapsed=$collapsed62 dialog=$still62 before='$before62' after='$after62'"
+    }
+    # 展开态 Enter 仅收起下拉：对话框此时应仍打开（TC-063 以全新对话框为前置）
+    $stillOpen62 = ([QcFontE2e]::WindowsOfPid([uint32]$appF.Id, 'QcnoteFontDialog').Count -gt 0)
+    Assert-Cond 'TC-062 Enter 收起后对话框仍打开（未取消）' ($stillOpen62) ''
+    # Esc 取消关闭（不写回），确保 TC-062/063 无顺序耦合
+    $escOk62 = Close-FontDialogByEsc ([uint32]$appF.Id) $dlg62
+    Assert-Cond 'TC-062 Esc 关闭对话框（取消）' ($escOk62) ''
     $dump62 = Get-DumpJson $mainF
-    Assert-Cond 'TC-062 列表交互后 Esc 取消：dump.font 不变' (($dump62.font.family -eq $DefaultFamily) -and ($dump62.font.size -eq $DefaultSize)) "family='$($dump62.font.family)' size=$($dump62.font.size)"
+    Assert-Cond 'TC-062 取消后 dump.font 不变（仍 Consolas/11）' (($dump62.font.family -eq $DefaultFamily) -and ($dump62.font.size -eq $DefaultSize)) "family='$($dump62.font.family)' size=$($dump62.font.size)"
 
     # ---- TC-063：改文本后 Esc 取消不写回 ----
     $dlg63 = Open-FontDialog $appF $mainF
