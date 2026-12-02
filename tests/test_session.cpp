@@ -1571,3 +1571,152 @@ TEST_CASE("文档列表：会话 docList 键前向兼容与容错", "[session][d
         REQUIRE(cased.docListWidth == 180);
     }
 }
+
+// ===========================================================================
+// 编辑区字体（需求-字体设置）子任务 A：core 会话持久化扩展。
+// 覆盖「测试用例-字体设置」TC-001~006——[editor] 新键 fontName / fontSize 的
+// 往返与既有键共存、无键 nullopt、坏值容错、中文族名字节级往返、键名大小写
+// 不敏感、两字段均 nullopt 不写键；UI 恢复层钳制/安装校验与 e2e 由后续任务
+// 覆盖。
+// ===========================================================================
+
+TEST_CASE("字体：会话 font 键读写往返与共存", "[session][font]") {
+    testutil::TempDir tmp(L"font");
+    const std::filesystem::path ini = tmp.file(L"qcnote.ini");
+
+    // TC-001：与既有键一起 persistNow，落盘形态与回读一致
+    SECTION("TC-001 往返：fontName + fontSize 与既有键共存") {
+        SessionData data;
+        data.fontName = "Cascadia Mono";
+        data.fontSize = 14;
+        data.wordWrap = true;
+        data.docListWidth = 260;
+        REQUIRE(SessionManager::persistNow(ini, data));
+        {
+            // 文件级断言：键值形态（族名原样、字号十进制整数）
+            auto raw = IniFile::read(ini);
+            REQUIRE(raw.has_value());
+            REQUIRE(raw->value("editor", "fontName") == "Cascadia Mono");
+            REQUIRE(raw->value("editor", "fontSize") == "14");
+            REQUIRE(raw->value("editor", "wordWrap") == "true");
+            REQUIRE(raw->value("editor", "docListWidth") == "260");
+        }
+        const SessionData parsed = SessionManager::parseSession(ini);
+        REQUIRE(parsed.fontName == "Cascadia Mono");
+        REQUIRE(parsed.fontSize == 14);
+        REQUIRE(parsed.wordWrap == true);          // 既有键不受影响
+        REQUIRE(parsed.docListWidth == 260);
+        REQUIRE(parsed == data);                   // 全字段往返零损失
+    }
+
+    // TC-002：无 font 键的会话 → 两字段 nullopt，其余解析一致
+    SECTION("TC-002 前向兼容：旧 ini 无 font 键 → nullopt") {
+        testutil::writeBytes(ini,
+            "[editor]\r\n"
+            "wordWrap=true\r\n"
+            "lineNumbers=false\r\n");
+        const SessionData parsed = SessionManager::parseSession(ini);
+        REQUIRE(parsed.fontName == std::nullopt);
+        REQUIRE(parsed.fontSize == std::nullopt);
+        REQUIRE(parsed.wordWrap == true);
+        REQUIRE(parsed.lineNumbers == false);
+    }
+
+    // TC-004：中文族名字节级往返（UTF-8 直通，本层不做编码转换）
+    SECTION("TC-004 中文族名：UTF-8 字节级往返") {
+        SessionData data;
+        data.fontName = "微软雅黑";
+        data.fontSize = 11;
+        REQUIRE(SessionManager::persistNow(ini, data));
+        const SessionData parsed = SessionManager::parseSession(ini);
+        REQUIRE(parsed.fontName == std::string("微软雅黑"));
+        REQUIRE(parsed.fontSize == 11);
+    }
+
+    // TC-006：两字段均 nullopt → ini 不出现 fontName/fontSize 键
+    SECTION("TC-006 两字段均空：不写键") {
+        SessionData data;
+        data.wordWrap = false;
+        REQUIRE(SessionManager::persistNow(ini, data));
+        auto raw = IniFile::read(ini);
+        REQUIRE(raw.has_value());
+        REQUIRE(raw->value("editor", "fontName") == std::nullopt);
+        REQUIRE(raw->value("editor", "fontSize") == std::nullopt);
+    }
+}
+
+TEST_CASE("字体：会话 font 键容错与大小写不敏感", "[session][font]") {
+    testutil::TempDir tmp(L"font-tolerance");
+
+    // TC-003：fontSize 坏值（非数字/负/零/超 int 值域）→ nullopt；另一字段
+    // 合法仍有效
+    SECTION("TC-003 fontSize 坏值 → nullopt（fontName 合法仍有效）") {
+        const char* badValues[] = {"abc", "-5", "0", "9999999999"};
+        int caseId = 0;
+        for (const char* bad : badValues) {
+            const std::filesystem::path file =
+                tmp.file((L"size-bad-" + std::to_wstring(++caseId) + L".ini").c_str());
+            const std::string content = std::string("[editor]\r\nfontSize=") +
+                                        bad + "\r\nfontName=Cascadia Mono\r\n";
+            testutil::writeBytes(file, content);
+            const SessionData parsed = SessionManager::parseSession(file);
+            REQUIRE(parsed.fontSize == std::nullopt);
+            REQUIRE(parsed.fontName == "Cascadia Mono"); // 坏值不阻断合法键
+        }
+    }
+
+    // TC-003：fontName 空值/仅空白/超 128 字节 → nullopt；fontSize 合法仍有效
+    SECTION("TC-003 fontName 空值/空白/超长 → nullopt（fontSize 合法仍有效）") {
+        // 空值
+        testutil::writeBytes(tmp.file(L"name-empty.ini"),
+            "[editor]\r\n"
+            "fontName=\r\n"
+            "fontSize=12\r\n");
+        SessionData parsed = SessionManager::parseSession(tmp.file(L"name-empty.ini"));
+        REQUIRE(parsed.fontName == std::nullopt);
+        REQUIRE(parsed.fontSize == 12);
+
+        // 仅空白（trim 后为空）
+        testutil::writeBytes(tmp.file(L"name-blank.ini"),
+            "[editor]\r\n"
+            "fontName=   \r\n");
+        parsed = SessionManager::parseSession(tmp.file(L"name-blank.ini"));
+        REQUIRE(parsed.fontName == std::nullopt);
+
+        // 超 128 字节（129 字节 ASCII）
+        const std::string tooLong(129, 'A');
+        const std::string longContent =
+            "[editor]\r\nfontName=" + tooLong + "\r\nfontSize=12\r\n";
+        testutil::writeBytes(tmp.file(L"name-long.ini"), longContent);
+        parsed = SessionManager::parseSession(tmp.file(L"name-long.ini"));
+        REQUIRE(parsed.fontName == std::nullopt);
+        REQUIRE(parsed.fontSize == 12);
+
+        // 边界：恰好 128 字节合法
+        const std::string exact(128, 'B');
+        testutil::writeBytes(tmp.file(L"name-edge.ini"),
+            "[editor]\r\nfontName=" + exact + "\r\n");
+        parsed = SessionManager::parseSession(tmp.file(L"name-edge.ini"));
+        REQUIRE(parsed.fontName == exact);
+    }
+
+    // TC-005：节/键 ASCII 大小写不敏感（与 IniFile 既有匹配风格一致）
+    SECTION("TC-005 键名大小写不敏感") {
+        testutil::writeBytes(tmp.file(L"case.ini"),
+            "[editor]\r\n"
+            "FontName=Cascadia Mono\r\n"
+            "FONTSIZE=16\r\n");
+        const SessionData parsed = SessionManager::parseSession(tmp.file(L"case.ini"));
+        REQUIRE(parsed.fontName == "Cascadia Mono");
+        REQUIRE(parsed.fontSize == 16);
+    }
+
+    // trim 语义补充：族名前后空白被剥离后取值
+    SECTION("trim：族名前后空白剥离") {
+        testutil::writeBytes(tmp.file(L"trim.ini"),
+            "[editor]\r\n"
+            "fontName=  Cascadia Mono \t\r\n");
+        const SessionData parsed = SessionManager::parseSession(tmp.file(L"trim.ini"));
+        REQUIRE(parsed.fontName == "Cascadia Mono");
+    }
+}

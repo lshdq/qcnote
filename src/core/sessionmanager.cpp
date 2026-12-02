@@ -169,6 +169,13 @@ bool SessionManager::persistNow(const std::filesystem::path& iniPath, const Sess
                      *data.docListVisible ? "true" : "false");
     if (data.docListWidth)
         ini.setValue(kEditorSection, "docListWidth", std::to_string(*data.docListWidth));
+    // 编辑区字体（需求-字体设置）：族名按 UTF-8 原样落盘（escapeValue 自动
+    // 处理转义）、字号整数 pt。有值才写；缺失键对旧版本是未知键，读取忽略
+    // 零影响。字号/族名的钳制与安装校验均在 UI 恢复层，本层只存取
+    if (data.fontName)
+        ini.setValue(kEditorSection, "fontName", *data.fontName);
+    if (data.fontSize)
+        ini.setValue(kEditorSection, "fontSize", std::to_string(*data.fontSize));
 
     return IniFile::write(iniPath, ini);
 }
@@ -277,6 +284,25 @@ SessionData SessionManager::parseSession(const std::filesystem::path& iniPath, F
         const auto parsed = parseInt(*raw);
         if (parsed && *parsed >= 0 && *parsed <= std::numeric_limits<int>::max())
             data.docListWidth = static_cast<int>(*parsed);
+    }
+    // 编辑区字体（需求-字体设置）：族名 trim 后非空且 ≤ 128 字节才取值
+    //（超长视为坏值丢弃，防极端 ini 撑爆 UI 层）；字号仅认正整数且在 int
+    // 值域内（与 docListWidth 同口径：坏值丢弃不报错，钳 [6,72] 由 UI 恢复
+    // 层负责，本层不钳上限）
+    if (auto raw = ini->value(kEditorSection, "fontName")) {
+        std::string_view trimmed = *raw;
+        trimmed.remove_prefix(
+            std::min(trimmed.size(), trimmed.find_first_not_of(" \t")));
+        const std::size_t end = trimmed.find_last_not_of(" \t");
+        if (end != std::string_view::npos)
+            trimmed = trimmed.substr(0, end + 1);
+        if (!trimmed.empty() && trimmed.size() <= 128)
+            data.fontName = std::string(trimmed);
+    }
+    if (auto raw = ini->value(kEditorSection, "fontSize")) {
+        const auto parsed = parseInt(*raw);
+        if (parsed && *parsed > 0 && *parsed <= std::numeric_limits<int>::max())
+            data.fontSize = static_cast<int>(*parsed);
     }
 
     return data;

@@ -131,10 +131,13 @@ void EditorHost::configure(HWND sci, UINT dpi) const {
     };
     // 内容编码：UTF-8 直通（DEC-010）——文档内容与本编辑器字节流一致
     send(SCI_SETCODEPAGE, SC_CP_UTF8);
-    // 默认样式：Consolas 11pt（pt→px 由 Scintilla 按 DpiForWindow 换算）；
-    // 中文经 GDI font-linking 回退（技术默认 GDI，保持 ClearType 默认质量）
-    send(SCI_STYLESETFONT, STYLE_DEFAULT, reinterpret_cast<LPARAM>("Consolas"));
-    send(SCI_STYLESETSIZE, STYLE_DEFAULT, editor_metrics::FontPt);
+    // 默认样式字体：全局 font_（默认 Consolas 11pt，setFont 可切换；pt→px 由
+    // Scintilla 按 DpiForWindow 换算）；族名 UTF-8 直通（SurfaceGDI 经
+    // UTF16FromUTF8 转换），中文经 GDI font-linking 回退（技术默认 GDI，
+    // 保持 ClearType 默认质量）
+    send(SCI_STYLESETFONT, STYLE_DEFAULT,
+         reinterpret_cast<LPARAM>(font_.family.c_str()));
+    send(SCI_STYLESETSIZE, STYLE_DEFAULT, font_.sizePt);
     send(SCI_SETFONTQUALITY, SC_EFF_QUALITY_DEFAULT);
     send(SCI_STYLESETFORE, STYLE_DEFAULT,
          static_cast<LPARAM>(ui::ToColorRef(ui::CurrentPalette().textPrimary)));
@@ -318,6 +321,45 @@ void EditorHost::applyThemeColors(HWND sci) {
     send(SCI_INDICSETSTYLE, kIndicatorSearchCurrent, INDIC_BOX);
     send(SCI_INDICSETFORE, kIndicatorSearchCurrent,
          static_cast<LPARAM>(ui::ToColorRef(pal.searchMatchBorder)));
+}
+
+// —— 编辑区字体全局切换（需求-字体设置）——
+// 全局语义与 setWordWrap/setLineNumbers 一致：落标志 + 全部已建实例即时应用，
+// 新实例经 configure 继承 font_。仅重设样式与重算行号宽，不重建实例、不重装
+// 文本——撤销历史/光标/选区/滚动位置天然不受影响
+void EditorHost::setFont(const FontSpec& spec) {
+    FontSpec next = spec;
+    if (next.family.empty())
+        next.family = kDefaultFontFamily;  // 防御：空族名回退默认
+    if (next.sizePt <= 0)
+        next.sizePt = editor_metrics::FontPt;  // 防御：非正字号回退默认（钳
+                                               // [6,72] 由 UI 层负责）
+    if (next == font_)
+        return; // 与当前值相同：短路（对话框重复确定零开销）
+    font_ = std::move(next);
+    for (Entry& e : entries_) {
+        if (!e.hwnd || !IsWindow(e.hwnd)) continue;
+        applyFont(e.hwnd);
+    }
+}
+
+// 字体应用到单实例：顺序见头文件注释。STYLE_DEFAULT 设字体/字号后必须经
+// applyThemeColors 的 STYLECLEARALL 传播到全槽位（否则仅默认槽位生效）；
+// 着色槽位色随清空丢失，须在传播后重放；SCI_STYLESETFONT 触发字体重测但
+// 不发 SCN_ZOOM，行号边宽需显式重算
+void EditorHost::applyFont(HWND sci) {
+    SendMessageW(sci, SCI_STYLESETFONT, STYLE_DEFAULT,
+                 reinterpret_cast<LPARAM>(font_.family.c_str()));
+    SendMessageW(sci, SCI_STYLESETSIZE, STYLE_DEFAULT, font_.sizePt);
+    applyThemeColors(sci);
+    const Entry* e = find(sci);
+    if (e && e->doc) {
+        if (const core::LanguageEntry* lang =
+                core::effectiveLanguageForColoring(*e->doc))
+            applyLexerStyleColors(sci, *lang);
+    }
+    updateLineNumberWidth(sci);
+    InvalidateRect(sci, nullptr, TRUE);
 }
 
 void EditorHost::retheme() {

@@ -2,6 +2,7 @@
 // 状态源（M2 接入）：hasActiveDocument/activeDocumentHasUrl 由文档系统驱动，
 // currentEncoding/darkTheme/wordWrap/lineNumbers 由文档/主题/会话驱动。每次打开菜单前按
 // 当前状态重建模型（BuildMainMenu 为纯函数，无窗口依赖，可直接单测）。
+// 视图▸末尾含分隔线 +「字体…」（全局编辑区字体/字号设置入口，无文档亦可用）。
 #pragma once
 
 #include <string_view>

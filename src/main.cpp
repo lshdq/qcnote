@@ -36,6 +36,13 @@
 //       docListVisible/docListWidth，逻辑像素跨 DPI 稳定）。测试钩子：
 //       --selftest-doclist[=<结果文件>]（WM_APP+13 阶段推进）与 kMsgSelftestCommand
 //       7=ToggleDocList + --selftest-dump docList 采样段（持久化 e2e 用）。
+// 编辑区字体设置（ui/fontdialog + main.cpp 组装接线）：视图▸末尾分隔线 +
+//       「字体…」（无快捷键、无文档亦可用）打开自绘主题化对话框——字体族
+//       （枚举已安装族）+ 字号（6–72 整数）两维；确定后 g_editors.setFont
+//       全部编辑区实例即时应用（含行号数字；新实例经 configure 继承），随
+//       会话持久化（[editor] fontName/fontSize，启动恢复钳字号 + 未安装族名
+//       回退 Consolas）。测试钩子：--selftest-dump 的 font 段与
+//       kMsgSelftestCommand 8=SetFont（headless e2e 跨进程驱动对话框）。
 //
 // 模块职责划分：
 //   ui/theme    —— 语义主题 token + DPI 换算
@@ -107,6 +114,7 @@
 #include "ui/mainmenu.h"
 #include "ui/menu.h"
 #include "ui/numberingdialog.h"
+#include "ui/fontdialog.h"  // 字体对话框（编辑区字体设置，需在 numberingdialog 后展开依赖 dropdownlist）
 #include "ui/searchdialog.h"
 #include "ui/statusbar.h"
 #include "ui/tabs.h"
@@ -195,6 +203,8 @@ ui::SearchDialog g_searchDialog;    // 查找替换对话框（B5，M3-B）
 ui::NumberingDialog g_numberingDialog;  // 插入编号对话框（DEC-009：全局实例，
                                         // 与 g_searchDialog 同语义接入 UiLocked，模态
                                         // 期间单实例转发推迟、活动编辑器不被切换/销毁）
+ui::FontDialog g_fontDialog;  // 字体对话框（编辑区字体设置；与 g_numberingDialog
+                              // 同语义全局实例——模态期间接入 UiLocked，转发推迟）
 editor::EditorHost g_editors;       // Scintilla 编辑器（每文档一实例）
 editor::MultiCursorHost g_multiCursor;      // 多光标交互映射（B4，M3-B）
 editor::SearchController g_searchCtl;       // 查找控制器（B5，M3-B）
@@ -211,6 +221,9 @@ bool g_fileDialogOpen = false;       // 文件对话框打开中（uiLocked 语�
 bool g_wordWrap = false;             // 自动换行全局开关（旧版全局语义，B2）
 bool g_lineNumbers = true;           // 显示行号全局开关（默认显示，会话持久化）
 bool g_autoIndent = true;            // 回车自动缩进全局开关（默认开启，会话持久化）
+// 编辑区字体全局设置（默认 Consolas 11pt；所有实例共享，会话持久化
+// [editor] fontName/fontSize）
+editor::FontSpec g_font{editor::kDefaultFontFamily, editor::editor_metrics::FontPt};
 
 // 启动位置参数（D2：待打开文件路径，可多个）
 std::vector<std::filesystem::path> g_initialPaths;
@@ -354,7 +367,7 @@ std::filesystem::path ExePathOf() {
 // ---------------------------------------------------------------------------
 
 /// 立即落盘当前会话（文档 + normal 几何 + 最大化标志 + wordWrap/lineNumbers/
-/// autoIndent/darkTheme/docListVisible/docListWidth）
+/// autoIndent/darkTheme/docListVisible/docListWidth + fontName/fontSize）
 void PersistSessionNow() {
     if (!PersistenceActive()) return;
     core::SessionData data = core::SessionManager::buildSessionData(g_docManager);
@@ -367,6 +380,9 @@ void PersistSessionNow() {
     // 文档列表面板：显隐 + 宽度（逻辑像素，96 DPI 基准——跨 DPI 稳定）
     data.docListVisible = g_docList.visible();
     data.docListWidth = g_docList.widthLogical();
+    // 编辑区字体：全局族名 + 字号（[editor] fontName/fontSize）
+    data.fontName = g_font.family;
+    data.fontSize = g_font.sizePt;
     core::SessionManager::persistNow(g_paths.iniPath, data);
 }
 
@@ -391,7 +407,8 @@ bool UiLocked() {
     // 菜单 tracking（模态弹出中）同锁：WM_CLOSE 拒绝 + 转发消化走 200ms
     // 重试路径推迟（kMsgDrainForwardedPaths 的 UiLocked 分支为重试非丢弃）
     return g_dialogHost.active() || g_fileDialogOpen || g_searchDialog.active() ||
-           g_numberingDialog.active() || g_menuHost.tracking();
+           g_numberingDialog.active() || g_fontDialog.active() ||  // 字体对话框同属模态锁定
+           g_menuHost.tracking();
 }
 
 // 窗口标题：「文档名 *" - qcnote」（旧 QML title 绑定同构；无文档 "qcnote"）
@@ -775,6 +792,29 @@ void DoInsertNumbering() {
         g_multiCursor.insertNumbering(sci, params.start, params.step, params.padZero);
     }
     FocusActiveEditor();  // 模态归还后焦点回编辑器（与查找对话框一致）
+}
+
+// ---------------------------------------------------------------------------
+// 视图▸字体…（编辑区字体与字号全局设置）
+// ---------------------------------------------------------------------------
+
+// 视图▸字体…：模态对话框预填当前字体 → 确定 = 全部实例即时应用 + 会话记忆。
+// 取消/Esc 不改设置（showModal false 不写回）；模态期间 UiLocked() 生效，
+// WM_CLOSE 被拒绝、单实例转发推迟（与查找/插入编号对话框同语义）。字号在
+// UI 层已钳 [6,72]，此处按防御再钳一次；族名为对话框枚举拼写（已安装校验
+// 在对话框确定路径完成）。
+void DoFontDialog() {
+    ui::FontSelection sel;
+    sel.family = core::utf8ToWide(g_font.family);
+    sel.sizePt = g_font.sizePt;
+    if (g_fontDialog.showModal(g_mainWindow, sel)) {
+        g_font.family = core::wideToUtf8(sel.family);
+        g_font.sizePt = std::clamp(sel.sizePt, ui::fontdialog_metrics::FontSizeMin,
+                                   ui::fontdialog_metrics::FontSizeMax);
+        g_editors.setFont(g_font);  // 全部实例即时应用；新实例经 configure 继承
+        TriggerSessionSave();       // 500ms 防抖；退出前 flush 兜底
+    }
+    FocusActiveEditor();  // 焦点归还活动编辑器（无文档则主窗口）
 }
 
 // ---------------------------------------------------------------------------
@@ -1407,6 +1447,11 @@ void RouteCommand(ui::Command cmd) {
         break;
     case ui::Command::InsertNumbering:
         DoInsertNumbering();
+        break;
+    case ui::Command::SetFont:
+        // 字体…：全局编辑区字体/字号设置对话框（无文档亦可用；确定后
+        // 全部实例即时应用 + 会话记忆）
+        DoFontDialog();
         break;
     case ui::Command::ToggleDarkTheme:
         // E5 双主题：token/控件/DWM/Scintilla 一次切换（SetDarkTheme 编排）
@@ -5074,6 +5119,26 @@ void RestoreAtStartup(HWND hwnd) {
     g_docList.setWidthLogical(
         session.docListWidth.value_or(ui::doclist_metrics::DefaultWidth));
 
+    // —— [editor] fontName/fontSize（编辑区字体；无记录保持默认 Consolas 11pt）。
+    //    族名经 CanonicalFontFamily 归一：命中则取枚举拼写（后续字体对话框
+    //    预填/比较口径一致），未命中（未安装，便携/跨机器 ini）保持默认
+    //    Consolas（DEC-003）；字号钳 [6,72]。此时无编辑器实例：仅落值，
+    //    后续 configure 继承 ——
+    {
+        editor::FontSpec f{editor::kDefaultFontFamily, editor::editor_metrics::FontPt};
+        if (session.fontName) {
+            if (const auto canon = ui::CanonicalFontFamily(core::utf8ToWide(*session.fontName))) {
+                f.family = core::wideToUtf8(*canon);
+            }
+        }
+        if (session.fontSize) {
+            f.sizePt = std::clamp(*session.fontSize, ui::fontdialog_metrics::FontSizeMin,
+                                  ui::fontdialog_metrics::FontSizeMax);
+        }
+        g_font = f;
+        g_editors.setFont(g_font);  // 此时无实例：仅落值，后续 configure 继承
+    }
+
     // —— 1) 文档按序打开 + 光标恢复 + 手动语言恢复 ——
     core::Document* lastSuccess = nullptr;
     for (const auto& entry : session.documents) {
@@ -5270,6 +5335,10 @@ void WriteSelftestDump() {
                 ", \"bottom\": " + std::to_string(static_cast<int>(panel.bottom)) +
                 "},\n";
     }
+    // 编辑区字体采样（字体 e2e：TC-050~063 对话框应用/会话持久化往返断言；
+    // family 为 UTF-8 归一枚举拼写，size 为整数 pt）
+    json += "  \"font\": {\"family\": \"" + JsonEscape(g_font.family) +
+            "\", \"size\": " + std::to_string(g_font.sizePt) + "},\n";
     RECT wr{};
     GetWindowRect(g_mainWindow, &wr);
     json += "  \"window\": {\"x\": " + std::to_string(wr.left) +
@@ -5708,6 +5777,9 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // 持久化 e2e 的 TC-005 UI 侧闭环用——headless 无法驱动真实菜单交互，
         // 经此钩子走等价命令路径；宽度调整经对主窗口合成鼠标消息拖拽分隔条）
         case 7: RouteCommand(ui::Command::ToggleDocList); break;
+        // = 菜单「视图▸字体…」（headless e2e 经此钩子打开对话框，跨进程
+        // WM_SETTEXT/Enter 驱动；--selftest-dump 的 font 段采样断言用）
+        case 8: RouteCommand(ui::Command::SetFont); break;
         // 代码着色 T3：5=语言▸自动、6=语言▸纯文本（与菜单同一 RouteCommand
         // 路径）；100+i（i=0..20）=语言项 i（core 注册表/菜单顺序，如
         // 100=C、103=Java、106=Python、120=YAML）——headless 无法驱动真实

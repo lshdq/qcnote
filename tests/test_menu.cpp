@@ -4,6 +4,8 @@
 // 四象限/置灰/命令与注册表对应）。全部纯逻辑，不依赖窗口存在。
 #include <catch2/catch_test_macros.hpp>
 
+#include <string>  // std::wstring（CommandName 返回值比较）
+
 #include "core/syntax.h"  // 代码着色 T3：语言注册表（子菜单结构/命令对应断言）
 #include "ui/commands.h"
 #include "ui/mainmenu.h"
@@ -213,7 +215,7 @@ TEST_CASE("主菜单结构（E1）默认无文档状态", "[menu][mainmenu]") {
     // 视图：勾选态（dark/wordWrap/docList 默认不勾；lineNumbers/autoIndent
     // 默认开启即勾选）
     const int view = m.item(0, 4).submenu;
-    REQUIRE(m.itemCount(view) == 5);
+    REQUIRE(m.itemCount(view) == 7);  // 5 项 + 末尾分隔线 + 字体…
     CHECK(m.item(view, 0).text == L"深色主题");
     CHECK(m.item(view, 0).command == Command::ToggleDarkTheme);
     CHECK_FALSE(m.item(view, 0).checked);
@@ -231,6 +233,59 @@ TEST_CASE("主菜单结构（E1）默认无文档状态", "[menu][mainmenu]") {
     CHECK(m.item(view, 4).command == Command::ToggleDocList);
     CHECK_FALSE(m.item(view, 4).checked);  // MainMenuState.docListVisible 默认 false
     CHECK(m.item(view, 4).shortcut.empty());  // 菜单唯一入口，无快捷键
+    // 视图末尾：分隔线 + 字体…（全局编辑区字体/字号设置入口）
+    CHECK(m.item(view, 5).kind == MenuItem::Kind::Separator);
+}
+
+// 视图▸字体…（编辑区字体设置需求 TC-010~013）：入口位置/文本/命令映射、
+// 无文档与有文档两态可用性、无快捷键无勾选态、命令名，以及枚举插入后语言
+// 命令组辅助函数的相对偏移不受影响
+TEST_CASE("视图▸字体…菜单项（TC-010~013）", "[menu]") {
+    // —— TC-010：默认态（无文档）项属性 ——
+    {
+        const MenuModel m = BuildMainMenu(MainMenuState{});
+        const int view = m.item(0, 4).submenu;
+        REQUIRE(m.itemCount(view) == 7);
+        const MenuItem& it = m.item(view, 6);
+        CHECK(it.text == L"字体…");                       // 全角省略号
+        CHECK(it.command == Command::SetFont);
+        CHECK(it.shortcut.empty());                        // 无快捷键
+        CHECK_FALSE(it.checked);                           // 无勾选态
+        CHECK(it.enabled);                                 // 全局设置：无文档亦可用
+        CHECK(m.item(view, 5).kind == MenuItem::Kind::Separator);  // 前置分隔线
+    }
+    // —— TC-011/012：hasActiveDocument 两态均 enabled（全局设置语义）——
+    {
+        MainMenuState s;
+        s.hasActiveDocument = false;
+        const MenuModel m = BuildMainMenu(s);
+        const int view = m.item(0, 4).submenu;
+        CHECK(m.item(view, 6).enabled);
+    }
+    {
+        MainMenuState s;
+        s.hasActiveDocument = true;
+        const MenuModel m = BuildMainMenu(s);
+        const int view = m.item(0, 4).submenu;
+        CHECK(m.item(view, 6).enabled);
+    }
+    // —— TC-013：命令名与语言组偏移不受视图分组插入影响 ——
+    CHECK(std::wstring(CommandName(Command::SetFont)) == L"SetFont");
+    // 语言组：SelectLanguageAuto..PlainText 返回 true / 下标 -1；21 语言项
+    // 返回 true / 对应下标 0..20
+    CHECK(isSelectLanguageCommand(Command::SelectLanguageAuto));
+    CHECK(selectLanguageIndex(Command::SelectLanguageAuto) == -1);
+    CHECK(isSelectLanguageCommand(Command::SelectLanguagePlainText));
+    CHECK(selectLanguageIndex(Command::SelectLanguagePlainText) == -1);
+    for (int i = 0; i < 21; ++i) {
+        const Command lang = static_cast<Command>(
+            static_cast<int>(Command::SelectLanguageC) + i);
+        CHECK(isSelectLanguageCommand(lang));
+        CHECK(selectLanguageIndex(lang) == i);
+    }
+    // SetFont 非语言命令
+    CHECK_FALSE(isSelectLanguageCommand(Command::SetFont));
+    CHECK(selectLanguageIndex(Command::SetFont) == -1);
 }
 
 TEST_CASE("主菜单状态接线（有文档/GBK/主题开关）", "[menu][mainmenu]") {

@@ -5,7 +5,7 @@
 //   （utf8/gbk）+ 未命名 N\uid（uid 即标签位置记录，DEC-001）+ N\language
 //   （仅手动指定语言时写，DEC-004）+ active（URL）
 //   或 activeUid（两键互斥，整组重写）+ [window] x/y/width/height/maximized
-//  （[editor] wordWrap/lineNumbers 前向兼容读写）；
+//  （[editor] wordWrap/lineNumbers/fontName/fontSize 前向兼容读写）；
 // - 恢复查询：parseSession 容错解析（坏条目丢弃、编号跳号容忍、url 与 uid
 //   均空丢弃、旧格式无 uid 未命名条目跳过【DEC-005】、编码非法回退自动识别、
 //   language 非法丢弃回退自动识别【DEC-004】、
@@ -78,6 +78,11 @@ struct SessionData {
     /// [editor] 文档列表面板宽——逻辑像素（96 DPI 基准，跨 DPI 稳定，已批准
     /// 方案决策）。恢复时由 UI 层钳制 [120, 客户区宽/3]，本层只存取不钳
     std::optional<int> docListWidth;
+    /// [editor] 编辑区字体族（UTF-8，需求-字体设置）——有值才写；恢复时由
+    /// UI 层做安装校验（未安装回退 Consolas），本层只存取不校验
+    std::optional<std::string> fontName;
+    /// [editor] 编辑区字号 pt——恢复时由 UI 层钳制 [6,72]，本层只校验 >0
+    std::optional<int> fontSize;
 
     bool operator==(const SessionData&) const = default;
 };

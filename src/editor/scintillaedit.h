@@ -19,10 +19,12 @@
 //   防环：applying_ 标志标识「本次 Document 变更源自编辑器」，组装层据此跳过
 //   documentContentChanged 的反向回灌（仅 saveAs 遮蔽/编码重载等外部变化才回灌）。
 //
-// 字体：Consolas 11pt（旧 QML AppTheme.fontFamilyMono + font.pointSize 11 同值）。
-// Scintilla 的 pt→px 换算用 DpiForWindow（SurfaceGDI::Init），PMv2 下自动随
-// 窗口 DPI 缩放，WM_DPICHANGED_AFTERPARENT 由 Scintilla 自行重测字体——本层
-// 不做手动字体换算。中文经 GDI font-linking 回退（技术保持默认 GDI）。
+// 字体：默认 Consolas 11pt（旧 QML AppTheme.fontFamilyMono + font.pointSize 11
+// 同值），可经 setFont 全局切换（需求-字体设置；会话 [editor] fontName/fontSize
+// 驱动，所有实例共享）。Scintilla 的 pt→px 换算用 DpiForWindow（SurfaceGDI::
+// Init），PMv2 下自动随窗口 DPI 缩放，WM_DPICHANGED_AFTERPARENT 由 Scintilla
+// 自行重测字体——本层不做手动字体换算。族名 UTF-8 直通（SurfaceGDI 经
+// UTF16FromUTF8 转换）；中文经 GDI font-linking 回退（技术保持默认 GDI）。
 //
 // 换行：全局开关（旧 QML SessionManager.wordWrap 全局、所有文档共享；
 // EditorArea.qml 注释「跟随全局设置」实证），新实例继承当前模式。
@@ -68,6 +70,20 @@ constexpr int GutterRightGapX = 8;      // 行号与正文之间的间隙边宽�
                                         // 同为 gutterBackground 底色；逻辑像素，DPI 缩放）
 
 }  // namespace editor_metrics
+
+// —— 编辑区字体（需求-字体设置）——
+// 默认 Consolas 11pt；可经 EditorHost::setFont 全局切换（所有已建实例即时
+// 生效，新实例经 configure 继承），由会话 [editor] fontName/fontSize 驱动。
+// 族名为 UTF-8——Scintilla 5 的 SurfaceGDI 经 UTF16FromUTF8 转换后交给 GDI，
+// 中文族名无需本层再转 UTF-16；中文显示仍经 GDI font-linking 回退
+constexpr const char* kDefaultFontFamily = "Consolas";
+
+/// 编辑区字体规格（全局唯一；全局语义与 wordWrap/lineNumbers 一致）
+struct FontSpec {
+    std::string family;               // UTF-8 族名（setFont 防御空值回退默认）
+    int sizePt = editor_metrics::FontPt;  // 整数 pt（≤0 防御回退默认；不钳上限）
+    bool operator==(const FontSpec&) const = default;
+};
 
 // —— 查找高亮 indicator 序号（容器区 8..31；0..7 留给词法器、32..35 为
 // Scintilla IME 内部使用，均避开）——
@@ -141,6 +157,12 @@ public:
     //（'\n'）处理时读取判定——无 Scintilla 消息需要重发，开关即生效
     void setAutoIndent(bool on);
     bool autoIndent() const { return autoIndent_; }
+    // 编辑区字体全局切换（需求-字体设置；会话驱动，所有已建实例即时生效，
+    // 新实例经 configure 继承 font_）。防御：空族名/非正字号回退默认；与
+    // 当前值相同则短路（对话框重复确定零开销）。撤销历史/光标/选区不受
+    // 影响（仅样式重设），着色文档槽位色在样式传播后重放
+    void setFont(const FontSpec& spec);
+    const FontSpec& font() const { return font_; }
     // DPI 变化后重算全部实例行号边宽度：跨屏拖动时 Scintilla 子窗口经
     // WM_DPICHANGED_AFTERPARENT 按新 DPI 重测字体，但 zoom 不变、不发
     // SCN_ZOOM，行号宽（SCI_TEXTWIDTH 固定像素）不会自愈——主窗口
@@ -200,6 +222,12 @@ private:
     // SCI_SETMARGINLEFT 取 LineNumberPaddingX；关闭态两边宽 0、左内边距恢复
     // 默认 1；三项均与当前值相同才跳过（常规键入零冗余重设）
     void updateLineNumberWidth(HWND sci) const;
+    // 字体应用到单实例（setFont 与后续扩展共用；configure 自身在
+    // applyThemeColors 之前已设字体，不走本方法）：STYLE_DEFAULT 设字体/
+    // 字号 → applyThemeColors（STYLECLEARALL 把默认样式含字体传播到全槽位）→
+    // 有词法实例重放 applyLexerStyleColors（防着色槽被清空后丢色）→
+    // updateLineNumberWidth（字体度量变化，不依赖 SCN_ZOOM）→ 强制重绘
+    void applyFont(HWND sci);
     // 主题相关配色（configure 与 retheme 共用；字体/策略等与主题无关的项不重设）
     static void applyThemeColors(HWND sci);
     // 语言着色装配核心（代码着色 T3）：计算生效语言并按需装配/卸载（含
@@ -227,6 +255,7 @@ private:
     bool wordWrap_ = false;
     bool lineNumbers_ = true;  // 行号显示全局开关（默认显示；宽度随行数自适应）
     bool autoIndent_ = true;   // 回车自动缩进全局开关（默认开启；键入路径读取）
+    FontSpec font_{kDefaultFontFamily, editor_metrics::FontPt};  // 全局字体（会话驱动）
     RECT contentRect_{};
 };
 

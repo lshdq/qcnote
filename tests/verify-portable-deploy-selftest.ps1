@@ -18,7 +18,9 @@
 #   - 全部使用临时目标目录，绝不触碰 D:\Program\qcnote
 #   - 被测 qcnote 实例一律 --headless 启动（不可见窗口、不抢前台焦点）
 #   - 开发实例经 --userdir 临时目录隔离，WM_CLOSE 落盘不污染 %LOCALAPPDATA%
-#   - 不修改任何生产脚本与 C++ 源码（TC-011 注入后字节级还原并经 git 校验）
+#   - 不修改任何生产脚本与 C++ 源码（TC-011 注入后字节级还原 + 哈希保真校验；
+#     该用例经 build-portable.ps1 失败路径会全量清理 build-win——被测脚本
+#     设计行为，本脚本运行后开发产物需重新构建）
 # =====================================================================
 param(
     [string]$TempBase = 'D:\temp\aiRunner\opencode\qcnote-portable-deploy-selftest'
@@ -208,10 +210,12 @@ Record 'TC-009' ("自动选取最新产物（期望 {0}）" -f $latestDir.Name) 
 # =====================================================================
 Write-Host "`n==> TC-011 build 失败即停（注入语法错误 → exit 1 → 还原）" -ForegroundColor Cyan
 $cmakeBackup = Join-Path $TempBase 'CMakeLists.txt.tc011-bak'
+$cmakeHashBefore = $null   # 注入前字节级基线（还原保真校验用）
 $zipPath = Join-Path $DistDir "$($latestDir.Name).zip"
 $zipBefore = if (Test-Path $zipPath) { Get-Item $zipPath } else { $null }
 try {
     Copy-Item $CMakeLists $cmakeBackup -Force                       # 字节级备份
+    $cmakeHashBefore = (Get-FileHash $cmakeBackup -Algorithm SHA256).Hash
     Add-Content -Path $CMakeLists -Value '__TC011_INJECTED_INVALID_CMAKE_SYNTAX__ ((( !!!' -Encoding ascii
     $out = & pwsh -NoProfile -ExecutionPolicy Bypass -File $BuildScript 2>&1 | Out-String
     $code = $LASTEXITCODE
@@ -222,14 +226,26 @@ try {
           ($out -notmatch '组装便携目录') -and ($out -notmatch '打包完成') -and $zipUntouched
     Record 'TC-011' 'build 失败即停（exit 1、不组装、不打包）' $ok ("exit={0}; 报『cmake 配置失败』; 无组装/打包段; zip 未变动" -f $code)
 } finally {
-    # 字节级还原（Move 覆盖）并经 git 校验
-    if (Test-Path $cmakeBackup) { Move-Item $cmakeBackup $CMakeLists -Force }
-    $gitState = & git -C $Root status --porcelain -- CMakeLists.txt 2>&1 | Out-String
-    if ([string]::IsNullOrWhiteSpace($gitState)) {
-        Write-Host 'TC-011 还原校验：CMakeLists.txt 与 git 基线一致（无改动）' -ForegroundColor Green
+    # 字节级还原（Move 覆盖）并校验还原保真度：以注入前备份哈希为基线对比。
+    # 原实现用 git 干净校验（status --porcelain 期望为空）——在含合法未提交
+    # 改动的工作区（如字体设置特性轮的 M CMakeLists.txt）必然误报；还原
+    # 保真的本意是「与注入前字节一致」，哈希对比才是正确口径。
+    $hashAfterRestore = $null
+    if (Test-Path $cmakeBackup) {
+        Move-Item $cmakeBackup $CMakeLists -Force
+        $hashAfterRestore = (Get-FileHash $CMakeLists -Algorithm SHA256).Hash
+    }
+    if ($null -ne $hashAfterRestore -and $hashAfterRestore -eq $cmakeHashBefore) {
+        Write-Host 'TC-011 还原校验：CMakeLists.txt 与注入前字节级一致' -ForegroundColor Green
     } else {
-        Write-Host "TC-011 还原校验：异常！CMakeLists.txt 残留改动：$gitState" -ForegroundColor Red
-        Record 'TC-011' 'CMakeLists.txt 还原' $false "git 状态异常：$gitState"
+        Write-Host 'TC-011 还原校验：异常！CMakeLists.txt 与注入前不一致（还原失败或残留注入）' -ForegroundColor Red
+        Record 'TC-011' 'CMakeLists.txt 还原' $false '还原后哈希与注入前备份不一致'
+    }
+    # 已知副作用（build-portable.ps1 设计行为，非本脚本缺陷）：TC-011 失败
+    # 路径在 cmake 配置前全量清理 build-win 目录，开发产物（qcnote.exe 及
+    # 测试可执行文件）被连带删除——本脚本运行后需重新构建开发工作区。
+    if (-not (Test-Path $DevExe)) {
+        Write-Host '注意：build-win\qcnote.exe 已被 build-portable.ps1 失败路径清理（设计行为），开发产物需重新构建' -ForegroundColor Yellow
     }
 }
 

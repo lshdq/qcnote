@@ -9,6 +9,8 @@
 //   - 搜索四项：有活动文档才可用（欢迎页置灰）
 //   - 深色主题/自动换行/显示行号/自动缩进/文档列表：勾选态（状态源由文档/
 //     主题/会话驱动）
+//   - 视图▸字体…：全局编辑区字体/字号设置对话框入口（末尾分隔线后；无勾选
+//     态、无快捷键；无文档亦可用）
 //   - 编辑▸插入编号…：有活动文档且多光标态（选区数 ≥ 2）才可用（列模式
 //     填充编号；无快捷键，DEC-006）
 // 子菜单叶子（UTF-8/GBK）不单独承载 enabled——父级置灰即整组不可达
@@ -102,6 +104,10 @@ MenuModel BuildMainMenu(const MainMenuState& state) {
     // 入口——对齐行号/自动缩进先例；勾选态 = 面板当前可见性）
     m.addItem(view, L"文档列表", {}, Command::ToggleDocList).checked =
         state.docListVisible;
+    // 字体…：全局编辑区字体/字号设置对话框（排在视图末尾分隔线后；无勾选
+    // 态、无快捷键；全局设置——无文档亦可用，不加 enabled 条件）
+    m.addSeparator(view);
+    m.addItem(view, L"字体…", {}, Command::SetFont);
 
     // —— 主菜单（顶层：文件▸ / 编辑▸ / 搜索▸ / ── / 视图▸ / ── / 退出）——
     m.addSubmenuEntry(root, L"文件", file);
