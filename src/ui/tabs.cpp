@@ -26,6 +26,7 @@
 #include <utility>
 
 #include "titlebar.h"  // ComputeTitleBarLayout（tabArea 几何单一来源）
+#include "tooltip.h"   // ShowTrackTooltip（tooltip 屏幕内定位共享助手）
 
 namespace ui {
 
@@ -308,6 +309,17 @@ std::wstring AccessibleTabName(const TabItem& item) {
     return name;
 }
 
+std::wstring TabTooltipText(const TabItem& item) {
+    // 与 DocListPanel::tooltipTextFor 完全同口径：有路径显示完整路径，否则
+    // 显示名；未保存追加「（未保存）」（TC-07）
+    std::wstring text = (item.hasPath && !item.path.empty()) ? item.path
+                                                             : item.displayName;
+    if (item.modified) {
+        text += L"（未保存）";
+    }
+    return text;
+}
+
 // ---------------------------------------------------------------------------
 // TabStrip
 // ---------------------------------------------------------------------------
@@ -426,14 +438,17 @@ void TabStrip::setModified(int index, bool modified) {
     markDirtyAndInvalidate();
 }
 
-bool TabStrip::setHasPath(int index, bool hasPath) {
+bool TabStrip::setHasPath(int index, bool hasPath, std::wstring fullPath) {
     if (index < 0 || index >= static_cast<int>(items_.size())) {
         return false;
     }
-    if (items_[static_cast<size_t>(index)].hasPath == hasPath) {
-        return false; // 同值短路：不置脏、不触发重绘（与 setDisplayName 同策略）
+    TabItem& it = items_[static_cast<size_t>(index)];
+    if (it.hasPath == hasPath && it.path == fullPath) {
+        return false;  // 同值短路：不置脏、不触发重绘（与 setDisplayName 同策略）
     }
-    items_[static_cast<size_t>(index)].hasPath = hasPath;
+    it.hasPath = hasPath;
+    it.path = std::move(fullPath);
+    hideTooltip();  // tooltip 文本随路径变化（另存为/重命名），显示中即隐藏（同 DocListPanel）
     markDirtyAndInvalidate();
     return true;
 }
@@ -1259,32 +1274,24 @@ void TabStrip::showTooltip() {
     if (!tooltip_ || !hwnd_) {
         return;
     }
-    tipText_ = items_[static_cast<size_t>(hoverIndex_)].displayName;
-    if (items_[static_cast<size_t>(hoverIndex_)].modified) {
-        tipText_ += L"（未保存）";
+    if (hoverIndex_ < 0 || hoverIndex_ >= static_cast<int>(items_.size())) {
+        return;  // 范围防御：陈旧 hover（外部整表重建后计时到）不越界
     }
-    // 定位：光标右侧、标签条下缘之下（屏幕坐标，钳制在所在显示器工作区内）
+    tipText_ = TabTooltipText(items_[static_cast<size_t>(hoverIndex_)]);
+    // 定位：锚点 = 光标 x + 标签条底边（屏幕坐标），偏移右下 12/2（物理像素
+    // 随 DPI）。定位与屏幕内钳制统一经共享助手 ShowTrackTooltip（需求-路径
+    // 显示与提示定位优化，替换原写死 300/24 估算）：激活后 GetWindowRect 实际
+    // 尺寸 → PlaceTooltip 同步重定位到锚点所在显示器工作区内；锚点不在任何
+    // 显示器上（headless/私有桌面）时不钳制
     POINT cursor{};
     GetCursorPos(&cursor);
     const TabStripGeometry g = geometry();
     const UINT dpi = WindowDpi(hwnd_);
-    POINT bottom{0, g.area.bottom};
-    ClientToScreen(hwnd_, &bottom);
-    int x = cursor.x + Scale(12, dpi);
-    int y = bottom.y + Scale(2, dpi);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mi)) {
-        const int workLeft = static_cast<int>(mi.rcWork.left);
-        const int workRight = static_cast<int>(mi.rcWork.right);
-        const int workBottom = static_cast<int>(mi.rcWork.bottom);
-        x = std::clamp(x, workLeft, std::max(workLeft, workRight - 300));
-        y = std::min(y, workBottom - Scale(24, dpi));
-    }
+    POINT anchor{cursor.x, g.area.bottom};
+    ClientToScreen(hwnd_, &anchor);
     TOOLINFO ti = makeToolInfo();
     SendMessageW(tooltip_, TTM_UPDATETIPTEXT, 0, reinterpret_cast<LPARAM>(&ti));
-    SendMessageW(tooltip_, TTM_TRACKPOSITION, 0, MAKELPARAM(x, y));
-    SendMessageW(tooltip_, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&ti));
+    ShowTrackTooltip(tooltip_, ti, anchor, {Scale(12, dpi), Scale(2, dpi)});
     tipVisible_ = true;
 }
 

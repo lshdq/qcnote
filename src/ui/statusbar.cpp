@@ -1,9 +1,11 @@
 // 状态栏实现。段布局计算（数据变化时 update 急切重排以供差分失效；尺寸/DPI
 // 变化置脏由绘制/tooltip 命中时惰性重排），绘制与 tooltip 命中共用同一布局；
-// 路径段超宽以 DT_PATH_ELLIPSIS 中部省略（旧 QML ElideMiddle 语义）。
+// 路径段超宽经 StatusElidePathHead 头部省略（保留文件名与尾部目录，需求-路径
+// 显示与提示定位优化），绘制端 DT_END_ELLIPSIS 仅作安全网。
 #include "statusbar.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace ui {
 
@@ -44,6 +46,34 @@ std::wstring StatusEncodingText(const StatusData& d) {
 
 std::wstring StatusLineEndingText(const StatusData& d) {
     return d.hasDoc ? d.lineEnding : L"";
+}
+
+std::wstring StatusElidePathHead(const std::wstring& path, int maxWidth,
+                                 const std::function<int(const std::wstring&)>& measure) {
+    if (path.empty() || maxWidth <= 0 || !measure) return L"";
+    // 路径无分隔符：无从省略目录，原样返回（超宽由绘制端 DT_END_ELLIPSIS 截断）
+    const size_t lastSep = path.find_last_of(L'\\');
+    if (lastSep == std::wstring::npos) return path;
+    const int full = measure(path);
+    if (full <= maxWidth) return path;  // 放得下：原样
+    constexpr wchar_t kEllipsis[] = L"...";
+    if (measure(kEllipsis) > maxWidth) return L"";  // 省略号本身放不下
+    // 文件名起点 = 最后一个分隔符之后；候选分隔符位置 s：下标 >= 1 且位于
+    // 文件名之前（结果 "...\dir\file.txt" 的后缀以分隔符开头，不显示半个
+    // 目录名，决策 A2）。s 从小到大扫描：s 越小后缀越长越宽——第一个放得下
+    // 的 s 即「最小的放得下的 s」（更小的 s 全部放不下，可安全停止），保留
+    // 尽可能多的尾部目录
+    for (size_t i = 1; i <= lastSep; ++i) {
+        if (path[i] != L'\\') continue;
+        const std::wstring candidate = kEllipsis + path.substr(i);
+        if (measure(candidate) <= maxWidth) {
+            return candidate;
+        }
+    }
+    // 没有任何候选放得下：保留 "...\<完整文件名>"（可超宽，由绘制端
+    // DT_END_ELLIPSIS 安全网截断）；lastSep >= 1 恒成立（下标 0 的分隔符
+    // 已在无分隔符分支排除，防御兜底亦用它）
+    return kEllipsis + path.substr(lastSep);
 }
 
 // ---------------------------------------------------------------------------
@@ -194,8 +224,10 @@ void StatusBar::measureAndLayout(const RECT& clientRect) const {
     };
 
     // 左组（行/列→总字符）从左排起；右组（语言→编码→换行→路径）从右排起
-    //（语言最先入组 = 最靠右段，VS Code 同位）；路径段限宽 PathMaxWidth，
-    // 剩余宽度不足时按段从左向右压缩省略。
+    //（语言最先入组 = 最靠右段，VS Code 同位）；路径段（组内最后元素 = 右组
+    // 最左段）上限 = min(PathMaxWidth, 可用宽 − 其余各段自然宽与间距)（需求-
+    // 路径显示与提示定位优化，决策 A1：路径吃剩余空间、不挤压任何其他段），
+    // 超宽经 StatusElidePathHead 头部省略。
     HDC dc = GetDC(hwnd_);
     if (!dc) return;
     const HGDIOBJ oldFont = SelectObject(dc, font_);
@@ -226,21 +258,52 @@ void StatusBar::measureAndLayout(const RECT& clientRect) const {
     const int availW = clientRect.right - clientRect.left - 2 * margin;
     const int barTop = clientRect.bottom - Scale(statusbar_metrics::Height, dpi);
 
-    // 右组从右往左布置；路径段（组内最后元素）宽夹取到
-    // min(PathMaxWidth, availW/2)——长路径不吞没左侧行/列字段
-    const int pathMax =
-        std::min(Scale(statusbar_metrics::PathMaxWidth, dpi), std::max(0, availW / 2));
+    // othersTotal = 除路径外所有可见段自然宽之和 + spacing × (可见段数 − 1)
+    //（决策 A1：路径吃剩余空间，其余段按自然宽足额保留。路径被省略为空的
+    // 极端窄窗口下仍按含路径计一份间距——差异只在临界宽度，防御口径从简）
+    const bool hasPath = !right.empty() && right.back().id == SegId::Path;
+    int othersTotal = 0;
+    int otherCount = 0;
+    for (const Item& it : left) {
+        othersTotal += it.width;
+        ++otherCount;
+    }
+    for (const Item& it : right) {
+        if (it.id == SegId::Path) continue;
+        othersTotal += it.width;
+        ++otherCount;
+    }
+    othersTotal += spacing * std::max(0, otherCount + (hasPath ? 1 : 0) - 1);
+    const int pathMax = std::min(Scale(statusbar_metrics::PathMaxWidth, dpi),
+                                 std::max(0, availW - othersTotal));
+
+    // 右组从右往左布置（基线段序：语言→编码→换行→路径，路径 = 组内最左段）。
+    // 路径段宽夹取到 pathMax，显示文本经 StatusElidePathHead 头部省略，段宽
+    // 贴合省略后的显示文本（矩形与可见文字一致，tooltip 命中区同步）；省略
+    // 结果为空（上限耗尽/省略号放不下）→ 该段不布置、不推进 xRight（与空
+    // 文本段不入组的既有语义一致）
+    const auto measure = [&dc](const std::wstring& s) -> int {
+        SIZE sz{};
+        return GetTextExtentPoint32W(dc, s.c_str(), static_cast<int>(s.size()), &sz)
+                   ? static_cast<int>(sz.cx)
+                   : 0;
+    };
     int xRight = clientRect.right - margin;
     for (size_t i = 0; i < right.size(); ++i) {
         Item& it = right[i];
+        std::wstring text = it.text;
         int w = it.width;
-        if (it.id == SegId::Path) w = std::min(w, pathMax);
+        if (it.id == SegId::Path) {
+            const int w0 = std::min(w, pathMax);
+            text = StatusElidePathHead(it.text, w0, measure);
+            if (text.empty()) continue;
+            w = measure(text);
+        }
         const int leftEdge = xRight - w;
         StatusSegment& seg = segments_[static_cast<size_t>(it.id)];
-        seg.text = it.text;
+        seg.text = text;
         seg.bounds = {leftEdge, barTop, xRight, clientRect.bottom};
         seg.visible = true;
-        seg.isPath = (it.id == SegId::Path);
         xRight = leftEdge - spacing;
     }
 
@@ -253,7 +316,6 @@ void StatusBar::measureAndLayout(const RECT& clientRect) const {
         seg.text = it.text;
         seg.bounds = {xLeft, barTop, xLeft + w, clientRect.bottom};
         seg.visible = true;
-        seg.isPath = (it.id == SegId::Path);
         xLeft += w + spacing;
     }
 
@@ -351,10 +413,15 @@ void StatusBar::invalidateBar() const {
     InvalidateRect(hwnd_, &bar, FALSE);
 }
 
-RECT StatusBar::pathRect(const RECT& clientRect) const {
+RECT StatusBar::segmentRectForTest(SegId id, const RECT& clientRect) const {
+    if (id < SegId::LineCol || id >= SegId::Count) return RECT{};
     measureAndLayout(clientRect);
-    const StatusSegment& seg = segments_[static_cast<size_t>(SegId::Path)];
+    const StatusSegment& seg = segments_[static_cast<size_t>(id)];
     return seg.visible ? seg.bounds : RECT{};
+}
+
+RECT StatusBar::pathRect(const RECT& clientRect) const {
+    return segmentRectForTest(SegId::Path, clientRect);
 }
 
 void StatusBar::onMouseMove(POINT clientPt) {
@@ -398,7 +465,10 @@ void StatusBar::onTimer(UINT_PTR timerId) {
     if (data_.path.empty()) return;
     POINT cursor{};
     GetCursorPos(&cursor);
-    tooltip_.show(data_.path, {cursor.x + 16, cursor.y + 20});
+    // 锚点 = 光标，偏移右下 16/20（物理像素随 DPI，决策 A10）；定位经共享助手
+    // 钳制到锚点所在显示器工作区内（屏幕内显示）
+    const UINT dpi = WindowDpi(hwnd_);
+    tooltip_.show(data_.path, cursor, {Scale(16, dpi), Scale(20, dpi)});
     tipVisible_ = true;
 }
 
@@ -426,16 +496,17 @@ void StatusBar::drawBarContent(HDC target, const RECT& bar) const {
     for (const StatusSegment& seg : segments_) {
         if (!seg.visible || seg.text.empty()) continue;
         RECT tr = seg.bounds;
-        const UINT flags = DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX |
-                           (seg.isPath ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS);
+        // 各段统一左对齐 + 右缘省略安全网（路径段头部省略文本已预先算好；
+        // 决策 A7：DT_PATH_ELLIPSIS 中部省略与 isPath 一并移除）
+        const UINT flags = DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS;
         DrawTextW(target, seg.text.c_str(), -1, &tr, flags);
     }
     SelectObject(target, oldFont);
 }
 
 // 渲染整条到内存位图（R3-A）：视口原点平移到条带左上角，drawBarContent
-// 的绝对客户区坐标无需换算直接可画（含 DrawTextW 的 DT_PATH_ELLIPSIS/
-// DT_END_ELLIPSIS 矩形）；完成后复位原点，位图 (0,0) 即条带左上角
+// 的绝对客户区坐标无需换算直接可画（含 DrawTextW 的 DT_END_ELLIPSIS 矩形）；
+// 完成后复位原点，位图 (0,0) 即条带左上角
 void StatusBar::drawBarToMemory(HDC memDc, const RECT& bar) const {
     SetViewportOrgEx(memDc, -bar.left, -bar.top, nullptr);
     drawBarContent(memDc, bar);

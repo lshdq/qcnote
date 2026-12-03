@@ -66,6 +66,8 @@ struct TabItem {
     bool hasPath = false;  // 文档有磁盘路径（url 非空）——右键菜单「文件重命名…/
                            // 打开所在文件夹」可用性；新增字段带默认值，既有
                            // {name, modified} 聚合初始化不受影响
+    std::wstring path;     // 完整路径（tooltip 显示；无路径为空）——与 DocListItem
+                           // 同源语义（需求-路径显示与提示定位优化）
 };
 
 // —— 尺寸 token（逻辑像素，96 DPI 基准；使用处经 Scale(dpi) 换算）——
@@ -223,6 +225,11 @@ MenuModel BuildTabContextMenu(const TabItem& item, int index, int totalCount);
 // 无障碍名称：未保存状态入名（A2：「readme.md，未保存」）。
 std::wstring AccessibleTabName(const TabItem& item);
 
+// 标签 tooltip 文本（纯函数，单测覆盖；TC-07）：有磁盘路径显示完整路径，
+// 否则显示名；未保存追加「（未保存）」——与 DocListPanel::tooltipTextFor
+// 完全同口径（需求-路径显示与提示定位优化：标签 tips 与文档列表一致）。
+std::wstring TabTooltipText(const TabItem& item);
+
 // ---------------------------------------------------------------------------
 // Tab 条组件（mock 数据驱动；M2 接真实文档系统）
 // ---------------------------------------------------------------------------
@@ -241,10 +248,12 @@ public:
     void removeTab(int index);                      // 移除并钳制 active/focus/scroll
     void removeRange(int from, int to);             // 移除 [from, to)
     void setModified(int index, bool modified);
-    /// hasPath 写入（文档 url 空↔非空翻转，如未命名→另存为）：越界防御；
-    /// 变化频率低，仅影响右键菜单可用性不参与测量，但同值短路避免无效置脏重绘
+    /// hasPath + 完整路径写入（文档 url 空↔非空翻转或路径变化，如未命名→
+    /// 另存为/另存到新位置/重命名）：越界防御；hasPath 与 path 均未变化时
+    /// 同值短路。路径变化时隐藏显示中的 tooltip（文本已过时，同
+    /// DocListPanel::setHasPath；决策 A6：3 参签名对齐 DocListPanel）
     /// @return true = 实际变化（已置脏失效），false = 同值或越界（无操作）
-    bool setHasPath(int index, bool hasPath);
+    bool setHasPath(int index, bool hasPath, std::wstring fullPath);
     /// 显示名写入；同值短路返回 false（不置脏不重绘）——选区拖拽路径每帧经
     /// OnDocumentMetadataChanged 到达此处，同值必须消除无效置脏
     /// @return true = 实际变化（已置脏失效），false = 同值或越界（无操作）

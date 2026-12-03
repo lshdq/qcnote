@@ -364,10 +364,11 @@ add_test(NAME menu COMMAND test_menu)
 # M1-3 Tab 条单测：宽度自适应算法（DistributeTabWidths 全分支 + 向下取整边界）、
 # 几何与命中（ComputeTabStripGeometry/TabStripHitTest 纯函数）、右键菜单模型
 # （A3 动态数量与置灰）、无障碍名称、GDI 中英文测量（自然宽数据来源，屏幕 DC）。
-# tabs.cpp 引用 titlebar（tabArea 几何）与 menu（MenuModel）；tooltip 路径仅在
-# attach 后可达，单测不需要窗口。
+# tabs.cpp 引用 titlebar（tabArea 几何）、menu（MenuModel）与 tooltip
+# （ShowTrackTooltip 共享定位助手）；tooltip 显示路径仅在 attach 后可达，
+# 纯函数单测不需要窗口。
 add_executable(test_tabs tests/test_tabs.cpp src/ui/tabs.cpp src/ui/menu.cpp
-                          src/ui/theme.cpp src/ui/titlebar.cpp)
+                          src/ui/theme.cpp src/ui/titlebar.cpp src/ui/tooltip.cpp)
 target_compile_options(test_tabs PRIVATE /std:c++latest /utf-8)
 target_compile_definitions(test_tabs PRIVATE UNICODE _UNICODE NOMINMAX WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 target_include_directories(test_tabs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -381,7 +382,7 @@ add_test(NAME tabs COMMAND test_tabs)
 # 依赖）与 menu.cpp 的 MenuHost（单测不弹菜单——纯函数与数据接口为主，对齐
 # test_tabs 同款手法）；tooltip 另在不切换输入的私有桌面测试真实编辑器子类消息。
 add_executable(test_doclist tests/test_doclist.cpp tests/test_doclist_tooltip.cpp tests/test_manifest.rc
-                               src/ui/doclist.cpp src/ui/tabs.cpp
+                               src/ui/doclist.cpp src/ui/tabs.cpp src/ui/tooltip.cpp
                                src/ui/menu.cpp src/ui/theme.cpp src/ui/titlebar.cpp
                                src/editor/scintillaedit.cpp)
 target_compile_options(test_doclist PRIVATE /std:c++latest /utf-8)

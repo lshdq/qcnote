@@ -213,9 +213,12 @@ void Toolbar::showTooltipFor(Button button) {
     POINT cursor{};
     GetCursorPos(&cursor);
     const int idx = static_cast<int>(button);
-    // 保存禁用态提示「当前没有文档」（旧 QML enabled 三元文案）
+    // 保存禁用态提示「当前没有文档」（旧 QML enabled 三元文案）。
+    // 偏移经 DPI 换算（决策 A10）；定位经 ManualTooltip::show 内的共享助手
+    // 钳制到锚点所在显示器工作区内（屏幕内显示，需求-路径显示与提示定位优化）
+    const UINT dpi = WindowDpi(hwnd_);
     tooltip_.show(idx == 2 && !saveEnabled_ ? L"保存文档（当前没有文档）" : kTips[idx],
-                  {cursor.x + kTipCursorOffsetX, cursor.y + kTipCursorOffsetY});
+                  cursor, {Scale(kTipCursorOffsetX, dpi), Scale(kTipCursorOffsetY, dpi)});
     tipVisible_ = true;
     tipButton_ = button;
 }

@@ -22,7 +22,8 @@
 #include <utility>
 
 #include "documenticon.h"
-#include "tabs.h"  // BuildTabContextMenu / TabItem（右键菜单命令集复用）
+#include "tabs.h"     // BuildTabContextMenu / TabItem（右键菜单命令集复用）
+#include "tooltip.h"  // ShowTrackTooltip（tooltip 屏幕内定位共享助手）
 
 namespace ui {
 
@@ -1049,28 +1050,17 @@ void DocListPanel::showTooltip() {
         return;
     }
     tipText_ = tooltipTextFor(hoverIndex_);
-    // 定位到触发悬停的消息坐标，不读其他窗口上的物理鼠标。离屏宿主的提示
-    // 同样留在离屏位置；只有锚点在显示器上时才限制到该屏工作区。
-    POINT cursor = tipClientPt_;
-    if (!ClientToScreen(hwnd_, &cursor)) return;
+    // 定位到触发悬停的消息坐标，不读其他窗口上的物理鼠标。定位与屏幕内钳制
+    // 统一经共享助手 ShowTrackTooltip（需求-路径显示与提示定位优化，替换原
+    // 写死 300/24 估算）：只有锚点在显示器上时才限制到该屏工作区；离屏宿主
+    //（headless/私有桌面）的提示留在离屏位置，行为与改动前一致。
+    POINT anchor = tipClientPt_;
+    if (!ClientToScreen(hwnd_, &anchor)) return;
     const UINT dpi = dpi_;
-    int x = cursor.x + Scale(12, dpi);
-    int y = cursor.y + Scale(16, dpi);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    const HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL);
-    if (monitor && GetMonitorInfoW(monitor, &mi)) {
-        const int workLeft = static_cast<int>(mi.rcWork.left);
-        const int workRight = static_cast<int>(mi.rcWork.right);
-        const int workBottom = static_cast<int>(mi.rcWork.bottom);
-        x = std::clamp(x, workLeft, std::max(workLeft, workRight - 300));
-        y = std::min(y, workBottom - Scale(24, dpi));
-    }
     TOOLINFO ti = makeToolInfo();
     SendMessageW(tooltip_, TTM_UPDATETIPTEXT, 0, reinterpret_cast<LPARAM>(&ti));
-    SendMessageW(tooltip_, TTM_TRACKPOSITION, 0, MAKELPARAM(x, y));
+    ShowTrackTooltip(tooltip_, ti, anchor, {Scale(12, dpi), Scale(16, dpi)});
     tipVisible_ = true;
-    SendMessageW(tooltip_, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&ti));
 }
 
 // ---------------------------------------------------------------------------

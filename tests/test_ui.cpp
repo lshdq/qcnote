@@ -511,7 +511,7 @@ std::vector<StatusSegment> MakeSegments() {
         segs[i] = {L"seg" + std::to_wstring(i),
                    {static_cast<LONG>(10 + i * 100), 500,
                     static_cast<LONG>(90 + i * 100), 528},
-                   true, false};
+                   true};
     }
     return segs;
 }
@@ -559,8 +559,8 @@ TEST_CASE("StatusDiffInvalidRects：数据完全相同 → 空集合（零失效
     CHECK(StatusDiffInvalidRects({}, {}).empty());  // 空向量（未附着/首次前）
     // 双侧均不可见、仅 text 变化 → 不产生任何矩形（不可见段无需重绘）
     std::vector<StatusSegment> oHidden = MakeSegments(), nHidden = oHidden;
-    oHidden[2] = {L"old", {}, false, false};
-    nHidden[2] = {L"new", {}, false, false};
+    oHidden[2] = {L"old", {}, false};
+    nHidden[2] = {L"new", {}, false};
     CHECK(StatusDiffInvalidRects(oHidden, nHidden).empty());
 }
 
@@ -569,7 +569,7 @@ TEST_CASE("StatusDiffInvalidRects：旧不可见→新可见（选区从无到�
     std::vector<StatusSegment> oldSegs = MakeSegments();
     std::vector<StatusSegment> newSegs = oldSegs;
     oldSegs[1] = {};  // Selection 段旧不可见（默认构造）
-    newSegs[1] = {L"已选 3 字符", {106, 500, 190, 528}, true, false};
+    newSegs[1] = {L"已选 3 字符", {106, 500, 190, 528}, true};
     const std::vector<RECT> rects = StatusDiffInvalidRects(oldSegs, newSegs);
     REQUIRE(rects.size() == 1);
     CHECK(RectEq(rects[0], 106, 500, 190, 528));  // 旧无矩形 → 仅新 bounds
@@ -628,6 +628,123 @@ TEST_CASE("StatusDiffInvalidRects：负坐标与交错新旧 → 逐边 min/max 
     REQUIRE(rects.size() == 2);
     CHECK(RectEq(rects[0], -20, -5, 50, 20));         // 交错并集
     CHECK(RectEq(rects[1], 0, 500, 160, 528));        // 分离并集横跨 gap
+}
+
+// ---------------------------------------------------------------------------
+// 路径头部省略纯函数（TC-04，需求-路径显示与提示定位优化）：假测量
+// measure = 7×字符数（宽随长度线性、可手算）；真实 GDI 测量用例随后
+// ---------------------------------------------------------------------------
+
+TEST_CASE("StatusElidePathHead：头部省略纯函数（假测量）", "[ui][statusbar]") {
+    const auto measure = [](const std::wstring& s) {
+        return 7 * static_cast<int>(s.size());
+    };
+    // D:\dir1\dir2\dir3\file.txt = 26 字符 = 182px
+    const std::wstring path = L"D:\\dir1\\dir2\\dir3\\file.txt";
+    REQUIRE(measure(path) == 182);
+    // 放得下：原样返回
+    CHECK(StatusElidePathHead(path, 182, measure) == path);
+    // 依次省略前面的目录，后缀以分隔符开头（不显示半个目录名，决策 A2）
+    CHECK(StatusElidePathHead(path, 160, measure) == L"...\\dir2\\dir3\\file.txt");
+    CHECK(StatusElidePathHead(path, 150, measure) == L"...\\dir3\\file.txt");
+    CHECK(StatusElidePathHead(path, 100, measure) == L"...\\file.txt");
+    // 无候选放得下：保留 "...\<完整文件名>"（可超宽，绘制端 DT_END_ELLIPSIS
+    // 安全网截断）——文件名完整保留
+    CHECK(StatusElidePathHead(path, 80, measure) == L"...\\file.txt");
+    CHECK(StatusElidePathHead(path, 21, measure) == L"...\\file.txt");
+    // 省略号 "..." 本身放不下（3×7=21 > 20）：空串
+    CHECK(StatusElidePathHead(path, 20, measure).empty());
+    // maxWidth <= 0：空串
+    CHECK(StatusElidePathHead(path, 0, measure).empty());
+    CHECK(StatusElidePathHead(path, -5, measure).empty());
+    // 空路径：空串
+    CHECK(StatusElidePathHead(L"", 100, measure).empty());
+    // 无分隔符路径：放不下也原样返回（无从省略目录）
+    CHECK(StatusElidePathHead(L"file.txt", 20, measure) == L"file.txt");
+    // 性质断言：maxWidth 0..200 枚举——结果 == 原路径 / 空 / "..." 前缀 +
+    // 分隔符开头 + 完整文件名结尾
+    for (int w = 0; w <= 200; ++w) {
+        const std::wstring r = StatusElidePathHead(path, w, measure);
+        if (r == path || r.empty()) continue;
+        CAPTURE(w, r);
+        REQUIRE(r.size() > 3);
+        CHECK(r.compare(0, 3, L"...") == 0);
+        CHECK(r[3] == L'\\');
+        REQUIRE(r.size() >= 3 + 9);
+        CHECK(r.compare(r.size() - 8, 8, L"file.txt") == 0);  // 完整文件名结尾
+        // 后缀以分隔符开头：不出现半个目录名（第一个分隔符之后不接字母数字目录残段）
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 路径头部省略：真实 GDI 测量（TC-05）——与状态栏同字体（Segoe UI，-12px，
+// CreateFontW 参数同 StatusBar::ensureFont）+ 屏幕 DC。
+// 字体锚定 96 DPI 为本用例协议约定：测量与断言在同一字体下自洽（纯函数不依赖
+// 宿主 DPI），不随运行机器 DPI 变化。
+// ---------------------------------------------------------------------------
+
+TEST_CASE("StatusElidePathHead：真实 GDI 测量", "[ui][statusbar]") {
+    HFONT font = CreateFontW(-Scale(statusbar_metrics::FontPixelSize, 96), 0, 0, 0,
+                             FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    REQUIRE(font != nullptr);
+    HDC dc = GetDC(nullptr);
+    REQUIRE(dc != nullptr);
+    const HGDIOBJ old = SelectObject(dc, font);
+    const auto measure = [&](const std::wstring& s) -> int {
+        SIZE sz{};
+        if (!GetTextExtentPoint32W(dc, s.c_str(), static_cast<int>(s.size()), &sz)) {
+            return 0;
+        }
+        return static_cast<int>(sz.cx);
+    };
+    const std::wstring path = L"D:\\works\\qc\\qcnote\\src\\ui\\statusbar.cpp";
+    for (int w : {60, 80, 100, 140, 200, 300, 480}) {
+        const std::wstring r = StatusElidePathHead(path, w, measure);
+        CAPTURE(w, r);
+        const int rw = measure(r);
+        bool endsWithFile = r.size() >= 13 &&
+                            r.compare(r.size() - 13, 13, L"statusbar.cpp") == 0;
+        CHECK(endsWithFile);
+        // 结果宽 <= 上限，或为 "...\<完整文件名>" 兜底（可超宽，安全网截断）
+        if (rw > w) {
+            CHECK(r == L"...\\statusbar.cpp");
+        } else {
+            CHECK(rw <= w);
+            // 最大后缀性质（TC-05 补测，独立测试轮）：放得下的省略结果再保留
+            // 一个前导目录必须超宽——「优先省略前面、保留尽可能多的尾部目录」
+            // 在真实 GDI 测量（非线性字宽）下的显式验证（假测量侧由固定值
+            // 断言覆盖；此处防回退为最短后缀或任意字符截断的改坏不被发现）
+            if (r != path) {
+                REQUIRE(r.size() > 3);
+                REQUIRE(r.compare(0, 3, L"...") == 0);
+                const std::wstring suffix = r.substr(3);
+                REQUIRE(path.size() >= suffix.size());
+                const size_t s0 = path.size() - suffix.size();
+                REQUIRE(path.substr(s0) == suffix);
+                size_t sPrev = std::wstring::npos;
+                for (size_t i = 1; i < s0; ++i) {
+                    if (path[i] == L'\\') sPrev = i;  // < s0 的最大分隔符位置
+                }
+                if (sPrev != std::wstring::npos) {
+                    CAPTURE(w, sPrev);
+                    CHECK(measure(L"..." + path.substr(sPrev)) > w);
+                }
+            }
+        }
+    }
+    // 充足宽度：原样返回
+    CHECK(StatusElidePathHead(path, 2000, measure) == path);
+    // 结果恒以完整文件名结尾
+    for (int w : {60, 100, 200, 480}) {
+        const std::wstring r = StatusElidePathHead(path, w, measure);
+        REQUIRE(r.size() >= 13);
+        CHECK(r.compare(r.size() - 13, 13, L"statusbar.cpp") == 0);
+    }
+    SelectObject(dc, old);
+    ReleaseDC(nullptr, dc);
+    DeleteObject(font);
 }
 
 // ---------------------------------------------------------------------------
@@ -709,6 +826,23 @@ struct ToolbarHost {
 
 POINT centerOf(const RECT& r) {
     return {(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+}
+
+// hide 走系统淡出动画（约 250ms 后窗口才真正不可见，父流程探针结论）：
+// 泵消息轮询直到窗口不可见（上限 500ms），返回是否最终不可见。测试断言隐藏
+// 不能在 hide() 后立即判定，须带泵轮询。（独立测试轮自 TC-11 前的局部
+// namespace 上移：既有工具栏 tooltip 用例的隐藏断言同样需要，加固时序竞态）
+bool PumpUntilHidden(HWND tip) {
+    const ULONGLONG deadline = GetTickCount64() + 500;
+    while (IsWindowVisible(tip) != FALSE && GetTickCount64() < deadline) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        Sleep(5);
+    }
+    return IsWindowVisible(tip) == FALSE;
 }
 }  // namespace
 
@@ -945,6 +1079,217 @@ TEST_CASE("StatusBar::update 行为级：差分直绘像素断言与等值零绘
     sb.detach();
 }
 
+// ---------------------------------------------------------------------------
+// 路径段布局（TC-01/02/03 与 TC-19 段序回归，需求-路径显示与提示定位优化）：
+// pathMax = min(Scale(PathMaxWidth), availW − 其余各段自然宽与间距)（决策 A1：
+// 路径吃剩余空间、不挤压任何其他段）；段宽贴合省略后的显示文本（轮次 2 返修：
+// 不补白到上限，弹性空档吸收差值）；宿主用 PixelHost（WS_POPUP，客户区 ==
+// 窗口尺寸），SetWindowPos 调整客户区宽。
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// 与 StatusBar::ensureFont 同参数的字体测量（自然宽数据来源，同 test_tabs 手法）
+int MeasureWithStatusFont(HWND hwnd, const std::wstring& text) {
+    const UINT dpi = WindowDpi(hwnd);
+    HFONT f = CreateFontW(-Scale(statusbar_metrics::FontPixelSize, dpi), 0, 0, 0,
+                          FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                          DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    HDC dc = GetDC(hwnd);
+    const HGDIOBJ old = SelectObject(dc, f);
+    SIZE sz{};
+    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &sz);
+    SelectObject(dc, old);
+    ReleaseDC(hwnd, dc);
+    DeleteObject(f);
+    return sz.cx;
+}
+
+}  // namespace
+
+TEST_CASE("状态栏路径段布局：加宽上限与不挤压其他段（TC-01/02/03）", "[ui][statusbar]") {
+    PixelHost host;
+    StatusBar sb;
+    sb.attach(host.hwnd);
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    // 调整客户区宽并保持在屏内（PixelHost 为 WS_POPUP，客户区 == 窗口尺寸）。
+    // 宿主宽为逻辑像素（随 DPI 换算为物理宽）：高 DPI 下窗口可能超出屏幕，
+    // 几何断言不读像素，不受影响；高 400 为物理像素约定（状态栏贴 client 底缘，
+    // 宿主高不参与断言）。
+    const auto resizeHost = [&](int widthLogical) {
+        const int widthPx = Scale(widthLogical, WindowDpi(host.hwnd));
+        SetWindowPos(host.hwnd, nullptr, wa.left, wa.top, widthPx, 400,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        RECT c{};
+        GetClientRect(host.hwnd, &c);
+        return c;
+    };
+    const UINT dpi = WindowDpi(host.hwnd);
+    const auto measure = [&](const std::wstring& s) {
+        return MeasureWithStatusFont(host.hwnd, s);
+    };
+    const int cap320 = static_cast<int>(Scale(320, dpi));  // 基线上限（旧）
+    const int cap480 = static_cast<int>(Scale(480, dpi));  // 新上限
+    StatusData base;
+    base.hasDoc = true;
+    base.cursorLine = 1;
+    base.cursorColumn = 1;
+    base.totalChars = 100;
+    base.encoding = L"UTF-8";
+    base.lineEnding = L"LF";
+
+    // —— TC-01a（加宽回归钉）：构造 P1 = D:\ + dirNN\ 逐个增加目录 + file.txt，
+    // 直到自然宽跨过旧上限 Scale(320)；断言跨过后仍 ≤ Scale(480)（单目录约
+    // 30px 不会一步跨过 160px 余量；极端字体度量下超出则改用更短目录名重试），
+    // 且路径段宽 == 自然宽——完整显示（基线 320 上限下会被截到 320，此即加宽）
+    const auto buildPath = [](const wchar_t* stem, int dirs) {
+        std::wstring p = L"D:\\";
+        for (int i = 0; i < dirs; ++i) {
+            p += stem;
+            p += std::to_wstring(10 + i);
+            p += L"\\";
+        }
+        return p + L"file.txt";
+    };
+    std::wstring p1;
+    int p1W = 0;
+    for (const wchar_t* stem : {L"dir", L"d"}) {  // 超出 480 时用更短目录名重试
+        for (int dirs = 1; dirs <= 64; ++dirs) {
+            p1 = buildPath(stem, dirs);
+            p1W = measure(p1);
+            if (p1W > cap320) break;
+        }
+        if (p1W <= cap480) break;
+    }
+    REQUIRE(p1W > cap320);
+    REQUIRE(p1W <= cap480);
+    RECT client = resizeHost(1200);
+    StatusData d1 = base;
+    d1.path = p1;
+    sb.update(d1);
+    {
+        const RECT p = sb.pathRect(client);
+        CHECK(p.right - p.left == p1W);  // 完整显示（不省略、不补白）
+    }
+
+    // —— TC-01b（省略 + 贴合）：长路径 P2（自然宽 > Scale(480)）→ 显示文本 =
+    // StatusElidePathHead(P2, Scale(480))，段宽 == measure(显示文本) ≤ Scale(480)
+    std::wstring p2 =
+        L"C:\\very\\long\\directory\\structure\\that\\exceeds\\four\\"
+        L"hundred\\pixels\\in\\width\\for\\sure\\because\\it\\is\\"
+        L"quite\\a\\long\\path\\nested\\deeply\\module\\main.cpp";
+    while (measure(p2) <= cap480) {
+        p2 = L"C:\\a\\very\\much\\longer\\directory\\chain\\than\\before\\"
+             + p2.substr(3);  // 仍不足则继续加长目录链
+    }
+    REQUIRE(measure(p2) > cap480);
+    const std::wstring expected =
+        StatusElidePathHead(p2, static_cast<int>(cap480), measure);
+    REQUIRE_FALSE(expected.empty());
+    REQUIRE(expected.compare(0, 3, L"...") == 0);  // 头部省略形态
+    StatusData d2 = base;
+    d2.path = p2;
+    sb.update(d2);
+    {
+        const RECT p = sb.pathRect(client);
+        CHECK(p.right - p.left == measure(expected));  // 段宽贴合显示文本
+        CHECK(p.right - p.left <= cap480);
+    }
+
+    // —— TC-03：短路径（自然宽 < 480）→ 段宽 == 自然宽（不省略、不压缩）
+    StatusData sd = base;
+    sd.path = L"C:\\a.txt";
+    sb.update(sd);
+    {
+        const int natural = measure(sd.path);
+        REQUIRE(natural < cap480);
+        const RECT p = sb.pathRect(client);
+        CHECK(p.right - p.left == natural);
+    }
+
+    // —— TC-02：最小窗宽（metrics::MinWindowWidth = 800 逻辑像素）+ 选区 +
+    // 长路径 → 左组段不被挤压（各段宽 == 自然宽）；路径段 0 < 宽 < Scale(480)
+    client = resizeHost(metrics::MinWindowWidth);
+    StatusData nd = base;
+    nd.selectedChars = 42;
+    nd.path = p2;
+    sb.update(nd);
+    {
+        const RECT lc = sb.segmentRectForTest(StatusBar::SegId::LineCol, client);
+        const RECT sel = sb.segmentRectForTest(StatusBar::SegId::Selection, client);
+        const RECT tot = sb.segmentRectForTest(StatusBar::SegId::Total, client);
+        CHECK(lc.right - lc.left ==
+              MeasureWithStatusFont(host.hwnd, StatusLineColText(nd)));
+        CHECK(sel.right - sel.left ==
+              MeasureWithStatusFont(host.hwnd, StatusSelectionText(nd)));
+        CHECK(tot.right - tot.left ==
+              MeasureWithStatusFont(host.hwnd, StatusTotalText(nd)));
+        const RECT p = sb.pathRect(client);
+        const int pw = static_cast<int>(p.right - p.left);
+        CHECK(pw > 0);
+        CHECK(pw < cap480);
+    }
+
+    sb.detach();
+}
+
+// TC-19（右组段序回归，轮次 2 返修）：基线布局右组自右向左 语言（最右，VS Code
+// 同位）→ 编码 → 换行 → 路径（右组最左）——段间以 spacing 相接、语言段贴客户区
+// 右缘；宽窗口（1200 逻辑像素）与最小窗宽（metrics::MinWindowWidth）下同样成立。
+TEST_CASE("状态栏右组段序回归：语言→编码→换行→路径（TC-19）", "[ui][statusbar]") {
+    PixelHost host;
+    StatusBar sb;
+    sb.attach(host.hwnd);
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    // 宿主宽为逻辑像素（随 DPI 换算为物理宽，同 TC-01/02/03 用例）；高 400 为
+    // 物理像素约定（宿主高不参与断言）。
+    const auto resizeHost = [&](int widthLogical) {
+        const int widthPx = Scale(widthLogical, WindowDpi(host.hwnd));
+        SetWindowPos(host.hwnd, nullptr, wa.left, wa.top, widthPx, 400,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        RECT c{};
+        GetClientRect(host.hwnd, &c);
+        return c;
+    };
+    StatusData d;
+    d.hasDoc = true;
+    d.cursorLine = 1;
+    d.cursorColumn = 1;
+    d.selectedChars = 42;
+    d.totalChars = 100;
+    d.encoding = L"UTF-8";
+    d.lineEnding = L"CRLF";
+    d.language = L"Python";
+    d.path = L"C:\\dir1\\dir2\\dir3\\dir4\\dir5\\some\\file.txt";
+    // spacing/margin 按宿主实际 DPI 换算（与布局同源，不写死 96）
+    const UINT dpi = WindowDpi(host.hwnd);
+    const int spacing = static_cast<int>(Scale(statusbar_metrics::Spacing, dpi));
+    const int margin = static_cast<int>(Scale(statusbar_metrics::MarginH, dpi));
+
+    for (int width : {1200, metrics::MinWindowWidth}) {
+        const RECT client = resizeHost(width);
+        sb.update(d);
+        INFO("host width=" << width);
+        const RECT lang = sb.segmentRectForTest(StatusBar::SegId::Language, client);
+        const RECT enc = sb.segmentRectForTest(StatusBar::SegId::Encoding, client);
+        const RECT le = sb.segmentRectForTest(StatusBar::SegId::LineEnd, client);
+        const RECT pa = sb.pathRect(client);
+        REQUIRE(!IsRectEmpty(&lang));
+        REQUIRE(!IsRectEmpty(&enc));
+        REQUIRE(!IsRectEmpty(&le));
+        REQUIRE(!IsRectEmpty(&pa));
+        CHECK(lang.right == client.right - margin);         // 语言贴右缘（VS Code 同位）
+        CHECK(enc.right + spacing == lang.left);            // 编码在语言左侧
+        CHECK(le.right + spacing == enc.left);              // 换行在编码左侧
+        CHECK(pa.right + spacing == le.left);               // 路径在换行左侧（右组最左段）
+    }
+
+    sb.detach();
+}
+
 TEST_CASE("工具栏几何：3+1 分组布局等宽互不重叠且落在条带内", "[ui][toolbar]") {
     Toolbar tb;  // 未 attach：DPI 兜底 96
     const RECT client{0, 0, 600, 400};
@@ -1070,7 +1415,9 @@ TEST_CASE("工具栏 tooltip：悬停 600ms 计时到显示，离开隐藏", "[u
     CHECK(IsWindowVisible(tb.tooltipHwndForTest()));
     tb.onMouseLeave();
     CHECK_FALSE(tb.tooltipVisibleForTest());
-    CHECK_FALSE(IsWindowVisible(tb.tooltipHwndForTest()));
+    // hide 走系统淡出动画（约 250ms）：立即断言 IsWindowVisible 为时序竞态
+    //（负载高时偶发红）——泵消息轮询到不可见（上限 500ms，独立测试轮加固）
+    CHECK(PumpUntilHidden(tb.tooltipHwndForTest()));
 }
 
 // 回归钉：点击工具栏按钮即收起 tooltip。真实缺陷链路（点击「打开文件」→
@@ -1095,8 +1442,9 @@ TEST_CASE("工具栏 tooltip：点击按钮即收起（打开对话框残留回�
     REQUIRE(IsWindowVisible(tb.tooltipHwndForTest()));
     tb.onLButtonDown(centerOf(btns[1]));      // 点击 → 命令触发（真实链路为模态入口）
     CHECK(routed);
-    CHECK_FALSE(tb.tooltipVisibleForTest());  // 点击即收起
-    CHECK_FALSE(IsWindowVisible(tb.tooltipHwndForTest()));
+    CHECK_FALSE(tb.tooltipVisibleForTest());  // 点击即收起（内部标志立即翻转）
+    // 系统级窗口经淡出动画消失（约 250ms）——泵轮询判定（同上，加固）
+    CHECK(PumpUntilHidden(tb.tooltipHwndForTest()));
 }
 
 // 回归钉（测试用例 TC-002 组件层）：失活清理（main.cpp WM_ACTIVATE
@@ -1118,8 +1466,9 @@ TEST_CASE("工具栏 tooltip：失活清理后再次进入重新计时（TC-002 
     REQUIRE(tb.tooltipVisibleForTest());
     REQUIRE(IsWindowVisible(tb.tooltipHwndForTest()));
     tb.onMouseLeave();                        // 失活路由（组件层）
-    CHECK_FALSE(tb.tooltipVisibleForTest());  // tooltip 隐藏
-    CHECK_FALSE(IsWindowVisible(tb.tooltipHwndForTest()));
+    CHECK_FALSE(tb.tooltipVisibleForTest());  // tooltip 隐藏（内部标志立即翻转）
+    // 系统级窗口经淡出动画消失（约 250ms）——泵轮询判定（同上，加固）
+    CHECK(PumpUntilHidden(tb.tooltipHwndForTest()));
     tb.onMouseMove(centerOf(btns[1]));        // 失活后再次进入同一按钮
     CHECK_FALSE(tb.tooltipVisibleForTest());  // onTimer 前不可见（重新计时中）
     tb.onTimer(3);                            // 重新计时到
@@ -1170,6 +1519,145 @@ TEST_CASE("工具栏 tooltip：保存禁用/启用态文案切换（TTM_GETTEXT 
     CHECK(currentTipText() == L"保存文档（Ctrl+S）");
     tb.onMouseLeave();
     CHECK_FALSE(tb.tooltipVisibleForTest());
+}
+
+// ---------------------------------------------------------------------------
+// tooltip 屏幕内定位（TC-10/11/12，需求-路径显示与提示定位优化）：PlaceTooltip
+// 纯函数全分支、激活后实际尺寸随文本变化、ManualTooltip::show 真实钳制与
+// 停用后再显示。
+// ---------------------------------------------------------------------------
+
+TEST_CASE("PlaceTooltip：纯函数全分支（TC-10）", "[ui][tooltip]") {
+    const RECT work{0, 0, 1920, 1040};
+    // ① 放得下：期望原点 = anchor + offset
+    POINT p = PlaceTooltip({100, 100}, {16, 20}, {200, 40}, work);
+    CHECK(p.x == 116);
+    CHECK(p.y == 120);
+    // 右溢：x 钳到 work.right − tip.cx
+    p = PlaceTooltip({1900, 100}, {16, 20}, {200, 40}, work);
+    CHECK(p.x == 1720);
+    CHECK(p.y == 120);
+    // ② 下溢且上方可翻：翻到锚点上方（anchor.y − |offset.y| − tip.cy，决策 A4）
+    p = PlaceTooltip({100, 1000}, {16, 20}, {200, 40}, work);
+    CHECK(p.x == 116);
+    CHECK(p.y == 940);
+    // 下溢且上方不可翻（锚点近顶缘、偏移极大 → 上方放不下）：y 钳到
+    // work.bottom − tip.cy
+    p = PlaceTooltip({100, 30}, {16, 1000}, {200, 40}, work);
+    CHECK(p.x == 116);
+    CHECK(p.y == 1000);
+    // ③ 浮层大于工作区：贴左/上缘
+    p = PlaceTooltip({100, 100}, {16, 20}, {2000, 2000}, work);
+    CHECK(p.x == 0);
+    CHECK(p.y == 0);
+    // ④ 退化工作区（right <= left）：不钳制，返回期望原点
+    p = PlaceTooltip({5000, 5000}, {16, 20}, {200, 40}, {100, 100, 100, 100});
+    CHECK(p.x == 5016);
+    CHECK(p.y == 5020);
+    p = PlaceTooltip({5000, 5000}, {16, 20}, {200, 40}, {0, 0, 100, 0});
+    CHECK(p.x == 5016);
+    CHECK(p.y == 5020);
+    // 负坐标显示器工作区：逐轴正确钳制
+    const RECT negWork{-1920, -200, -100, 900};
+    p = PlaceTooltip({-150, 100}, {16, 20}, {200, 40}, negWork);
+    CHECK(p.x == -300);  // 右溢 → negWork.right − tip.cx
+    p = PlaceTooltip({-3000, 100}, {16, 20}, {200, 40}, negWork);
+    CHECK(p.x == -1920);  // 左溢 → 贴左缘
+    p = PlaceTooltip({-150, 900}, {16, 20}, {200, 40}, negWork);
+    CHECK(p.y == 840);  // 下溢且上方可翻（work.top = -200）→ 翻到锚点上方
+}
+
+// TC-11：TRACK tooltip 激活后实际窗口尺寸随文本变化（ShowTrackTooltip 定位
+// 序列「激活 → GetWindowRect 实际尺寸 → PlaceTooltip 同步重定位」的数据来源
+// 回归钉——长文本（> 600px）在 ManualTooltip 限宽 600 处换行成多行，激活后
+// GetWindowRect 高于单行短文本）。防扰：ManualTooltip 窗口 WS_EX_NOACTIVATE|
+// WS_EX_TOOLWINDOW（毫秒级显示、无焦点无任务栏项，同既有 tooltip 用例）。
+// 轮次 3：hide 走系统淡出动画（约 250ms）——第一次 hide 后泵轮询到不可见再
+// 第二次 show（对齐真实使用：下一次显示至少隔一个悬停延迟）。
+// （PumpUntilHidden 助手已上移至 ToolbarHost 之后的共享匿名 namespace：
+// 既有工具栏 tooltip 用例的隐藏断言同样依赖它，独立测试轮加固）
+
+TEST_CASE("TRACK tooltip 激活后实际尺寸：长文本换行成多行（TC-11）", "[ui][tooltip]") {
+    ToolbarHost host;
+    REQUIRE(host.hwnd != nullptr);
+    ManualTooltip tt;
+    tt.create(host.hwnd);
+    REQUIRE(tt.valid());
+    RECT rcWork{};
+    REQUIRE(SystemParametersInfoW(SPI_GETWORKAREA, 0, &rcWork, 0) != FALSE);
+    // anchor/offset 为物理像素（屏幕坐标协议约定：ManualTooltip::show 的
+    // offset 由调用方按 DPI 换算传入，测试直接给定物理值，不随 DPI 缩放）
+    const POINT anchor{rcWork.left + 40, rcWork.top + 40};
+    const POINT offset{16, 20};
+    // 短文本：单行 → h1
+    tt.show(L"abc", anchor, offset);
+    RECT wr{};
+    REQUIRE(GetWindowRect(tt.tooltipWindowForTest(), &wr));
+    const int h1 = static_cast<int>(wr.bottom - wr.top);
+    CHECK(h1 > 0);
+    // 长路径（自然宽 > 600 = ManualTooltip 限宽）：换行成多行 → h2 > h1。
+    // 先 hide 并泵到不可见（淡出动画，见 PumpUntilHidden 注释）再第二次 show，
+    // 对齐真实使用：下一次显示至少隔一个悬停延迟；停用后再激活时窗口按新文本
+    // 重新布局，尺寸可靠
+    std::wstring longPath =
+        L"C:\\very\\long\\directory\\structure\\that\\exceeds\\six\\"
+        L"hundred\\pixels\\in\\width\\for\\sure\\because\\it\\is\\"
+        L"quite\\a\\long\\path\\with\\many\\nested\\directories\\"
+        L"and\\a\\file.txt";
+    tt.hide();
+    REQUIRE(PumpUntilHidden(tt.tooltipWindowForTest()));
+    tt.show(longPath, anchor, offset);
+    REQUIRE(GetWindowRect(tt.tooltipWindowForTest(), &wr));
+    const int h2 = static_cast<int>(wr.bottom - wr.top);
+    CHECK(h2 > 0);
+    CHECK(h2 > h1);
+    tt.hide();
+    REQUIRE(PumpUntilHidden(tt.tooltipWindowForTest()));
+    tt.destroy();
+}
+
+// TC-12：ManualTooltip::show 真实定位（加强版）——锚点贴主屏工作区右下角内
+// 5px 时：右缘精确钳制（wr.right == 工作区右缘）+ 下方放不下翻到锚点上方
+//（wr.bottom == anchor.y − |offset.y|）；hide 后窗口经系统淡出动画真实不可见
+//（泵轮询，轮次 3）；停用后可再次显示（左上角锚点：不翻转、不钳制，原点 ==
+// anchor + offset）。
+TEST_CASE("ManualTooltip::show：屏幕内钳制与停用后再显示（TC-12）", "[ui][tooltip]") {
+    ToolbarHost host;
+    REQUIRE(host.hwnd != nullptr);
+    ManualTooltip tt;
+    tt.create(host.hwnd);
+    REQUIRE(tt.valid());
+    RECT rcWork{};
+    REQUIRE(SystemParametersInfoW(SPI_GETWORKAREA, 0, &rcWork, 0) != FALSE);
+    const std::wstring longPath =
+        L"C:\\very\\long\\directory\\structure\\that\\exceeds\\six\\"
+        L"hundred\\pixels\\in\\width\\for\\sure\\because\\it\\is\\"
+        L"quite\\a\\long\\path\\with\\many\\nested\\directories\\"
+        L"and\\a\\file.txt";
+    // 锚点贴工作区右下角内 5px：右缘精确钳制 + 下方放不下 → 翻到锚点上方
+    //（anchor/offset 为物理像素屏幕坐标约定，不随 DPI 缩放）
+    tt.show(longPath, {rcWork.right - 5, rcWork.bottom - 5}, {16, 20});
+    RECT wr{};
+    REQUIRE(GetWindowRect(tt.tooltipWindowForTest(), &wr));
+    CHECK(wr.right > wr.left);   // 非空矩形
+    CHECK(wr.bottom > wr.top);
+    CHECK(wr.right == rcWork.right);              // 右缘精确钳制
+    CHECK(wr.bottom == rcWork.bottom - 5 - 20);   // 翻到锚点上方：bottom = anchor.y − |offset.y|
+    CHECK(IsWindowVisible(tt.tooltipWindowForTest()));
+    // 停用：TTM_TRACKACTIVATE(FALSE) 触发系统淡出动画（约 250ms 后才真正
+    // 不可见）——泵消息轮询直到不可见（上限 500ms），不能立即判定
+    tt.hide();
+    REQUIRE(PumpUntilHidden(tt.tooltipWindowForTest()));
+    CHECK_FALSE(IsWindowVisible(tt.tooltipWindowForTest()));
+    // 停用后再显示（左上角锚点，下方空间充足）：原点 == anchor + offset（不翻转、不钳制）
+    tt.show(L"abc", {rcWork.left + 5, rcWork.top + 300}, {16, 20});
+    REQUIRE(GetWindowRect(tt.tooltipWindowForTest(), &wr));
+    CHECK(IsWindowVisible(tt.tooltipWindowForTest()));
+    CHECK(wr.left == rcWork.left + 5 + 16);
+    CHECK(wr.top == rcWork.top + 300 + 20);
+    tt.hide();
+    REQUIRE(PumpUntilHidden(tt.tooltipWindowForTest()));
+    tt.destroy();
 }
 
 TEST_CASE("工具栏 wrap 激活态切换与绘制不崩溃（内存 DC 全流程释放）", "[ui][toolbar]") {

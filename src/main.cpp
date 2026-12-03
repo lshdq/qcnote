@@ -646,11 +646,14 @@ void RefreshStatusBar() {
 }
 
 // Tab 数据 = 管理器文档列表快照。图标从 displayName 分类；
-// hasPath 驱动右键菜单「文件重命名…/打开所在文件夹」可用性。
+// hasPath 驱动右键菜单「文件重命名…/打开所在文件夹」可用性；
+// path 供 tooltip 显示（完整路径，与文档列表同源语义，需求-路径显示与提示
+// 定位优化；另存为/重命名后经 OnDocumentMetadataChanged 同步）。
 void RefreshTabsFromManager() {
     std::vector<ui::TabItem> items;
     for (core::Document* doc : g_docManager.documents()) {
-        items.push_back({doc->displayName(), doc->modified(), !doc->url().empty()});
+        items.push_back({doc->displayName(), doc->modified(), !doc->url().empty(),
+                         doc->url().wstring()});
     }
     g_tabs.setItems(std::move(items));
 }
@@ -776,8 +779,10 @@ void OnDocumentMetadataChanged(core::Document* doc) {
     // 着色 T3：另存为换扩展名自动重识别、菜单手动切换统一走本接线；光标移动
     // 等高频 metadata 事件经 EditorHost 侧 lastLanguage 短路，零冗余装配）
     g_editors.setLanguage(doc);
-    // url 空↔非空翻转（未命名→另存为/重命名取消回退）：右键菜单新项可用性同步
-    if (idx >= 0) g_tabs.setHasPath(idx, !doc->url().empty());
+    // url 空↔非空翻转或路径变化（未命名→另存为/重命名）：右键菜单新项可用性
+    // 同步 + 标签 tooltip 路径更新（另存为/重命名后标签路径随 metadata 事件
+    // 同步，需求-路径显示与提示定位优化 TC-09）
+    if (idx >= 0) g_tabs.setHasPath(idx, !doc->url().empty(), doc->url().wstring());
     if (doc == g_docManager.activeDocument()) {
         RefreshWindowTitle();
         RefreshStatusBar();
@@ -3147,7 +3152,11 @@ void RunDocSelftestStage() {
         wchar_t title[256] = {};
         GetWindowTextW(g_mainWindow, title, 256);
         ok = ok && g_docManager.activeDocument() == d2 && wcsstr(title, L"*") == nullptr;
+        // 标签路径同步（TC-09，需求-路径显示与提示定位优化）：另存为后标签
+        // hasPath 且 path == 目标路径（tooltip 完整路径的数据来源）
+        ok = ok && g_tabs.item(1).hasPath && g_tabs.item(1).path == target.wstring();
         g_stDocSaveAs = ok;
+        g_docDetail += L"[stage4] tabPath=" + g_tabs.item(1).path + L"\n";
         PostMessageW(g_mainWindow, kMsgDocSelftestStage, 0, 0);
     } else if (g_docStage == 5) {
         g_docStage = 6;

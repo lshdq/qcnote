@@ -5,14 +5,15 @@
 //   [光标 ×N（多光标 >1 时；B4 前占位恒不显示）]｜共 N 字符（有文档时）｜
 //   ……弹性空档……｜语言（代码着色 T3：如「Python」；纯文本显示「纯文本」；
 //   无文档隐藏——右组最右段，VS Code 同位）｜编码（UTF-8 / UTF-8 BOM / GBK）｜
-//   换行风格（LF/CRLF）｜文件完整路径（超长 DT_PATH_ELLIPSIS 中部省略，
-//   悬停 tooltip 显示完整路径）
+//   换行风格（LF/CRLF）｜文件完整路径（超长经 StatusElidePathHead 头部省略：
+//   保留文件名与尽可能多的尾部目录，悬停 tooltip 显示完整路径）
 // 字体小号 textSecondary（旧 QML pointSize 9 → 12px@96dpi）。
 // 文本构建为纯函数（BuildStatusTexts，单测覆盖）；布局测量/绘制/tooltip 为组件。
 #pragma once
 
 #include <windows.h>
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -28,7 +29,9 @@ constexpr int Height = 28;       // 旧 QML implicitHeight 28
 constexpr int MarginH = 10;      // 左右边距（旧 QML leftMargin/rightMargin 10）
 constexpr int Spacing = 16;      // 字段间距（旧 QML RowLayout spacing 16）
 constexpr int FontPixelSize = 12; // 9pt ≈ 12px@96dpi
-constexpr int PathMaxWidth = 320; // 路径段最大宽（旧 QML maximumWidth 320）
+constexpr int PathMaxWidth = 480; // 路径段最大宽（逻辑像素；需求-路径显示与提示定位
+                                  // 优化：320 → 480，随 DPI 缩放，且让路径吃剩余
+                                  // 空间、不挤压其他段，见决策 A1）
 constexpr int TooltipDelayMs = 400; // 路径 tooltip 延迟（旧 QML ToolTip.delay 400）
 
 }  // namespace statusbar_metrics
@@ -62,13 +65,24 @@ std::wstring StatusLanguageText(const StatusData& d);     // 语言名（有文�
 std::wstring StatusEncodingText(const StatusData& d);     // 编码（有文档）
 std::wstring StatusLineEndingText(const StatusData& d);   // LF/CRLF（有文档）
 
+// 路径头部省略（纯函数，单测覆盖；需求-路径显示与提示定位优化）：优先省略前面
+// 的目录，保留文件名与尽可能多的尾部目录。规则：path 为空 / maxWidth <= 0 /
+// 省略号 "..." 本身放不下 → 返回空串；完整宽 <= maxWidth → 原样返回；否则在
+// 「各分隔符 '\\' 所在位置（下标 >= 1 且位于文件名之前）」中取最小的 s，使
+// measure("..." + path.substr(s)) <= maxWidth（结果形如 "...\dir\file.txt"，
+// 后缀以分隔符开头，不显示半个目录名，决策 A2）；没有任何候选放得下 →
+// s = 文件名前最后一个分隔符位置（返回 "...\<完整文件名>"，可超宽，由绘制端
+// DT_END_ELLIPSIS 安全网截断）；路径无分隔符 → 原样返回。
+// measure = 文本像素宽测量（生产 = 状态栏字体 GetTextExtentPoint32W；单测注入假测量）。
+std::wstring StatusElidePathHead(const std::wstring& path, int maxWidth,
+                                 const std::function<int(const std::wstring&)>& measure);
+
 // 布局段（measureAndLayout 产物，下标与 SegId 一一对应；R2-A 段级差分失效
-// 的比对单元）。isPath 只影响绘制省略样式，不参与差分判定
+// 的比对单元）
 struct StatusSegment {
-    std::wstring text;  // 显示文本（省略前的完整文本）
+    std::wstring text;  // 显示文本（路径段为头部省略后的文本，其余为完整文本）
     RECT bounds{};      // 客户区坐标
     bool visible = false;
-    bool isPath = false;
 };
 
 // 段级差分失效矩形（纯函数，无 HWND 依赖，Catch2 直接构造向量单测）：
@@ -100,12 +114,15 @@ public:
     // —— 绘制 ——
     void paint(HDC dc, const RECT& clientRect);
 
-    // —— 测试钩子 ——
-    RECT pathRect(const RECT& clientRect) const;  // 路径段矩形（空 = 无路径）
-
-private:
+    // —— 段标识（公开供测试钩子 segmentRectForTest 使用；决策 A8）——
     enum class SegId { LineCol = 0, Selection, CursorCount, Total, Language, Encoding, LineEnd, Path, Count };
 
+    // —— 测试钩子 ——
+    RECT pathRect(const RECT& clientRect) const;  // 路径段矩形（空 = 无路径）
+    // 任意段矩形（决策 A8，TC-02 左组段宽断言）：未可见/越界返回空矩形
+    RECT segmentRectForTest(SegId id, const RECT& clientRect) const;
+
+private:
     void ensureFont() const;
     void measureAndLayout(const RECT& clientRect) const;  // 惰性段布局
     void invalidateBar() const;

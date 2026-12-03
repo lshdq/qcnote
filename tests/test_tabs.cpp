@@ -268,6 +268,48 @@ TEST_CASE("无障碍名称含未保存状态", "[tabs]") {
 }
 
 // ---------------------------------------------------------------------------
+// 标签 tooltip 文本与路径写入（TC-07/TC-08，需求-路径显示与提示定位优化）：
+// TabTooltipText 与 DocListPanel::tooltipTextFor 完全同口径（路径优先、未保存
+// 后缀、无路径回退显示名）；setHasPath 3 参签名（决策 A6）对齐 DocListPanel。
+// ---------------------------------------------------------------------------
+
+TEST_CASE("TabTooltipText：路径优先、未保存后缀、无路径回退显示名（TC-07）", "[tabs]") {
+    // 有名 + 有路径 + 未修改：完整路径
+    CHECK(TabTooltipText({L"a.txt", false, true, L"C:\\dir\\a.txt"}) == L"C:\\dir\\a.txt");
+    // 有名 + 有路径 + 已修改：路径 +「（未保存）」
+    CHECK(TabTooltipText({L"a.txt", true, true, L"C:\\dir\\a.txt"}) ==
+          L"C:\\dir\\a.txt（未保存）");
+    // 未命名 + 已修改：显示名 +「（未保存）」
+    CHECK(TabTooltipText({L"未命名-1", true, false, L""}) == L"未命名-1（未保存）");
+    // hasPath 但 path 为空：回退显示名（防御口径与 DocListPanel 一致）
+    CHECK(TabTooltipText({L"a.txt", false, true, L""}) == L"a.txt");
+    // 未命名 + 无路径 + 未修改：显示名
+    CHECK(TabTooltipText({L"未命名-1", false, false, L""}) == L"未命名-1");
+}
+
+TEST_CASE("TabStrip setHasPath：路径写入、同值短路、越界（TC-08）", "[tabs]") {
+    TabStrip tabs;
+    REQUIRE(tabs.addTab({L"a.txt", false}) == 0);
+    // 写入：true 且 path 生效
+    CHECK(tabs.setHasPath(0, true, L"C:\\a.txt"));
+    CHECK(tabs.item(0).hasPath);
+    CHECK(tabs.item(0).path == L"C:\\a.txt");
+    // 同值（hasPath 与 path 均未变）：短路 false
+    CHECK_FALSE(tabs.setHasPath(0, true, L"C:\\a.txt"));
+    // 路径变化（另存为到新位置）：true 且更新
+    CHECK(tabs.setHasPath(0, true, L"D:\\b.txt"));
+    CHECK(tabs.item(0).hasPath);
+    CHECK(tabs.item(0).path == L"D:\\b.txt");
+    // 翻转清除（重命名取消回退）：true 且 path 清空
+    CHECK(tabs.setHasPath(0, false, L""));
+    CHECK_FALSE(tabs.item(0).hasPath);
+    CHECK(tabs.item(0).path.empty());
+    // 越界：false（防御，不崩溃）
+    CHECK_FALSE(tabs.setHasPath(7, true, L"x"));
+    CHECK_FALSE(tabs.setHasPath(-1, true, L"x"));
+}
+
+// ---------------------------------------------------------------------------
 // TabStrip::setDisplayName 同值短路（Win32界面性能修复 F2）：选区拖拽路径每帧
 // 经 OnDocumentMetadataChanged → setDisplayName 调用，同值必须短路返回 false
 // 不置脏重绘；实际变化返回 true。未 attach 组件即可测（数据接口不依赖宿主窗口，
