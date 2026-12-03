@@ -162,7 +162,7 @@ docs/                   # 需求文档 / 测试用例 / 决策项 / 审查记录
 
 | 依赖 | 版本 / 快照 | 来源 | 许可 | 用途 |
 |------|------------|------|------|------|
-| Scintilla | 5.6.9（version.txt=569） | Notepad++ GitHub 仓库稀疏检出，2026-11-10 master 快照（commit `61e17dde`） | Scintilla 历史许可（见 `vendor/scintilla/License.txt`） | 编辑组件（静态链接，排除 DLL 入口） |
+| Scintilla | 5.6.9（version.txt=569） | Notepad++ GitHub 仓库稀疏检出，2026-11-10 master 快照（commit `61e17dde`） | Scintilla 历史许可（见 `vendor/scintilla/License.txt`） | 编辑组件（静态链接，排除 DLL 入口）。**含本地补丁**：`PositionCache.cxx/.h` 的中文感知折行（仅 `LineLayout::WrapLine` 的 `SC_WRAP_WORD` 分支与两个辅助函数，带「qcnote 局部补丁」标记；上游升级时需重新套用，见 `docs/决策项/决策记录-自动换行中文感知折行-20261203111152.md`） |
 | Lexilla | 5.4.5（version.txt=545，tag `rel-5-4-5`） | ScintillaOrg/lexilla | Scintilla 历史许可（见 `vendor/lexilla/License.txt`） | 词法器库（静态链接，精选子集：lexlib 完整 + lexers 14 文件 15 词法器；不含上游 src/Lexilla.cxx，按名创建由 `src/editor/lexercatalogue.*` 项目侧复刻；INI 由 "props" 词法器承载，Go 由 cpp 词法器注入关键词表承载） |
 | WIL | commit `abb1bd35` | microsoft/wil | MIT | Win32 RAII 头文件库（header-only） |
 | Catch2 | v3.8.1 | catchorg/Catch2 | BSL-1.0 | 单元测试框架 |
@@ -197,6 +197,7 @@ exe 旁放置空标记文件 `qcnote.portable`：`qcnote.ini` 与 `drafts\` 均�
 - 多光标时 IME 预编辑（组合中字符串）在**所有光标处**显示（旧 Qt 版仅主光标处）；属视觉差异非功能缺陷——提交后每个光标正确上屏，单光标行为与旧版一致
 - Tab 超长省略的 tooltip 边框为系统绘制的 1 px 细线，不可定制（背景 / 文字颜色已随主题定制）
 - 开启「自动换行」后矩形列选行为退化（Scintilla 矩形选区不支持折行显示；默认 NoWrap 无影响）
+- 自动换行按中文感知规则折行（汉字间可断、英文/数字整体不拆、中文标点禁则、超过 20 字符的英文/数字串可在右边缘断开）。未做：日文行首禁则（小假名、长音号）、标点悬挂；整段找不到合法断点时为避免标点出现在行首会循环回退，可能把英文单词拆成 `informatio` / `n」。`；纯标点段等极限场景仍无法完全避免闭符号出现在行首；超长串完整放得下但其后空白放不下时会整串下移，可能留较大空白
 - 大文件（> 10 MB）不做性能优化，允许卡顿，不作为缺陷
 - 编码仅 UTF-8 / GBK（CP936），暂无其他编码
 - 用户可见字符串直接写中文，不做 i18n 抽取

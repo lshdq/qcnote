@@ -19,7 +19,7 @@ $env:PATH = "D:\Program\Qt\Tools\CMake_64\bin;D:\Program\Qt\Tools\Ninja;" + $env
 cmake -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-win
 
-# 3) 单元测试（8 套 Catch2：smoke/core/ui/menu/tabs/search/session/platform）
+# 3) 单元测试（10 套 Catch2：smoke/core/ui/menu/tabs/doclist/search/session/platform/wrap）
 ctest --test-dir build-win --output-on-failure
 ```
 
@@ -67,11 +67,10 @@ src/
 └── icons/              # 应用图标资产
 vendor/                 # vendored 第三方源码：scintilla 5.6.9、lexilla 5.4.5、wil、
 │                       # catch2 v3.8.1、pcre2 10.45、nlohmann/json v3.12.0（版本与许可见 README）
-tests/                  # 8 套 Catch2 单元测试 + 7 个 verify-*.ps1 selftest/e2e 脚本
+tests/                  # 10 套 Catch2 单元测试（wrap 为中文感知折行，直连 Scintilla 内部头）+ verify-*.ps1 selftest/e2e 脚本
 tools/                  # verify-smoke.ps1 / verify-metrics.ps1
 build-win/              # MSVC/Ninja 构建目录（当前产物）
 build/                  # 旧 Qt 版历史构建产物（保留不动）
-docs/                   # 需求文档 / 测试用例 / 决策项 / 审查记录 / 测试报告
 ```
 
 ## 扩展约定

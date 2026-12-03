@@ -37,6 +37,14 @@ enum class PointEnd {
 	endEither = lineEnd | subLineEnd,
 };
 
+// qcnote 局部补丁：中文感知折行（见 docs/决策项/决策记录-自动换行中文感知折行-20261203111152.md）
+// 折行用字符分类与相邻判定，供 LineLayout::WrapLine 的 Word 模式与测试直接调用。
+enum class WrapCharClass { Space, Word, Ideo, Open, Close, Infix, Neutral, Glue };
+WrapCharClass WrapClassOf(int ch) noexcept;
+bool CanWrapBreakBetween(int chPrev, int chNext) noexcept;
+// 超长英文/数字串阈值（整行范围内按码点计数）：超过才允许在右边缘拆开，恰 20 不拆
+constexpr int WrapLongTokenChars = 20;
+
 class BidiData {
 public:
 	std::vector<std::shared_ptr<Font>> stylesFonts;

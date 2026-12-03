@@ -344,6 +344,160 @@ int LineLayout::LastStyle() const noexcept {
 	return styles[numCharsInLine];
 }
 
+// qcnote 局部补丁：中文感知折行（见 docs/决策项/决策记录-自动换行中文感知折行-20261203111152.md）
+// 字符分类：ASCII 显式判定；非 ASCII 用 CategoriseCharacter 的一般类别，
+// Po 中的中文/全角标点与连字符类显式列集，Lo 按 CJK 区间判为 Ideo。
+WrapCharClass Scintilla::Internal::WrapClassOf(int ch) noexcept {
+	if (ch <= 0) {
+		return WrapCharClass::Space;	// 防御：无效值按空白处理（IsBreakSpace 同域）
+	}
+	if (ch < 0x80) {
+		if (IsBreakSpace(ch)) {
+			return WrapCharClass::Space;	// 空格/Tab/C0 控制符
+		}
+		switch (ch) {
+		case '(':
+		case '[':
+		case '{':
+			return WrapCharClass::Open;
+		case ')':
+		case ']':
+		case '}':
+		case '!':
+		case '?':
+		case '%':
+		case ';':
+		case ':':
+		case '/':
+		case '\\':
+			return WrapCharClass::Close;
+		case '.':
+		case ',':
+		case '\'':
+		case '"':
+		case '-':
+			return WrapCharClass::Infix;
+		default:
+			break;
+		}
+		if (((ch >= '0') && (ch <= '9')) ||
+			((ch >= 'A') && (ch <= 'Z')) ||
+			((ch >= 'a') && (ch <= 'z')) ||
+			(ch == '_')) {
+			return WrapCharClass::Word;
+		}
+		return WrapCharClass::Neutral;	// 其余 ASCII 符号
+	}
+	switch (ch) {
+	case 0x2010:	// ‐ hyphen
+	case 0x2011:	// ‑ non-breaking hyphen
+	case 0xFF0D:	// － fullwidth hyphen-minus
+		return WrapCharClass::Infix;
+	case 0x00B0:	// ° degree sign
+	case 0x2025:	// ‥ two dot leader
+	case 0x2026:	// … horizontal ellipsis
+	case 0x2030:	// ‰ per mille sign
+	case 0x2031:	// ‱ per ten thousand sign
+	case 0x3001:	// 、ideographic comma
+	case 0x3002:	// 。ideographic full stop
+	case 0xFF01:	// ！fullwidth exclamation mark
+	case 0xFF05:	// ％fullwidth percent sign
+	case 0xFF0C:	// ，fullwidth comma
+	case 0xFF0E:	// ．fullwidth full stop
+	case 0xFF1A:	// ：fullwidth colon
+	case 0xFF1B:	// ；fullwidth semicolon
+	case 0xFF1F:	// ？fullwidth question mark
+	case 0xFF0F:	// ／fullwidth solidus
+	case 0xFF3C:	// ＼fullwidth reverse solidus
+	case 0xFF61:	// ｡halfwidth ideographic full stop
+	case 0xFF64:	// ､halfwidth ideographic comma
+		return WrapCharClass::Close;
+	default:
+		break;
+	}
+	switch (CategoriseCharacter(ch)) {
+	case ccPs:
+	case ccPi:
+		return WrapCharClass::Open;
+	case ccPe:
+	case ccPf:
+		return WrapCharClass::Close;
+	case ccMn:
+	case ccMc:
+	case ccMe:
+		return WrapCharClass::Glue;	// 组合变音符
+	case ccCf:
+		return WrapCharClass::Glue;	// 含 ZWJ U+200D、U+FEFF
+	case ccZs:
+		return WrapCharClass::Space;	// 含 U+00A0、U+3000
+	case ccNd:
+	case ccNl:
+	case ccNo:
+	case ccPc:
+	case ccLu:
+	case ccLl:
+	case ccLt:
+	case ccLm:
+		return WrapCharClass::Word;
+	case ccLo:
+		// CJK 区间内的 Lo 为表意文字；区间外（其他语言的表意/字母文字）按 Word
+		if (((ch >= 0x1100) && (ch <= 0x11FF)) ||	// 谚文字母
+			((ch >= 0x2E80) && (ch <= 0x9FFF)) ||	// 部首/汉字/假名/注音
+			((ch >= 0xA960) && (ch <= 0xA97F)) ||	// 谚文字母扩展 A
+			((ch >= 0xAC00) && (ch <= 0xD7FF)) ||	// 谚文音节
+			((ch >= 0xF900) && (ch <= 0xFAFF)) ||	// CJK 兼容表意文字
+			((ch >= 0xFF66) && (ch <= 0xFF9F)) ||	// 半角片假名
+			((ch >= 0x20000) && (ch <= 0x3FFFF))) {	// CJK 扩展 B~
+			return WrapCharClass::Ideo;
+		}
+		return WrapCharClass::Word;
+	default:
+		return WrapCharClass::Neutral;
+	}
+}
+
+// qcnote 局部补丁：中文感知折行（见 docs/决策项/决策记录-自动换行中文感知折行-20261203111152.md）
+// 相邻两字 A|B 的断行判定，按需求判定表规则 1–11 先命中先生效；
+// 规则 1 扩展：A 是 ZWJ（U+200D）同样不断（emoji ZWJ 序列不在 ZWJ 之后拆开）。
+bool Scintilla::Internal::CanWrapBreakBetween(int chPrev, int chNext) noexcept {
+	if (chPrev == 0x200D) {
+		return false;	// 规则 1：ZWJ 两侧均不断（emoji 序列不在 ZWJ 后拆开）
+	}
+	const WrapCharClass a = WrapClassOf(chPrev);
+	const WrapCharClass b = WrapClassOf(chNext);
+	if (b == WrapCharClass::Glue) {
+		return false;	// 规则 1：A 是 ZWJ 或 B 是 Glue → 不断
+	}
+	if (b == WrapCharClass::Space) {
+		return false;	// 规则 2：行首不留空白
+	}
+	if (a == WrapCharClass::Space) {
+		return true;	// 规则 3：空白之后可断
+	}
+	if (a == WrapCharClass::Open) {
+		return false;	// 规则 4：开符号不留行尾
+	}
+	if (b == WrapCharClass::Close) {
+		return false;	// 规则 5：闭符号不出现在行首
+	}
+	if (a == WrapCharClass::Infix) {
+		return !((b == WrapCharClass::Word) || (b == WrapCharClass::Ideo));	// 规则 6
+	}
+	if (b == WrapCharClass::Infix) {
+		return !((a == WrapCharClass::Word) || (a == WrapCharClass::Ideo));	// 规则 7
+	}
+	if ((a == WrapCharClass::Ideo) || (b == WrapCharClass::Ideo)) {
+		return true;	// 规则 8：中文贴右边缘
+	}
+	if ((a == WrapCharClass::Word) && (b == WrapCharClass::Word)) {
+		return false;	// 规则 9：英文/数字整体不拆
+	}
+	if ((a == WrapCharClass::Word) && (b == WrapCharClass::Open)) {
+		return false;	// 规则 10：如 foo(
+	}
+	return true;	// 规则 11：其余可断
+}
+
 void LineLayout::WrapLine(const Document *pdoc, Sci::Position posLineStart, Wrap wrapState, XYPOSITION wrapWidth) {
 	// Document wants document positions but simpler to work in line positions
 	// so take care of adding and subtracting line start in a lambda.
@@ -368,23 +522,112 @@ void LineLayout::WrapLine(const Document *pdoc, Sci::Position posLineStart, Wrap
 			}
 			bool foundBreak = false;
 			if (wrapState != Wrap::Char) {
-				Sci::Position pos = lastGoodBreak;
-				while (pos > lastLineStart) {
-					// style boundary and space
-					if (wrapState != Wrap::WhiteSpace && (styles[pos - 1] != styles[pos])) {
-						break;
+				// qcnote 局部补丁：中文感知折行（见 docs/决策项/决策记录-自动换行中文感知折行-20261203111152.md）
+				// 超长 Word/Infix 串：右边缘断点落在连续「Word/Infix」串内部、且该串在整行
+				// 范围内按码点计数超过 WrapLongTokenChars 时，直接在右边缘断开（串完整放得下
+				// 时不拆，仍交给下方回溯）。向两侧各扫到第 WrapLongTokenChars+1 个字符即止。
+				if (wrapState == Wrap::Word) {
+					if ((lastLineStart < lastGoodBreak) && (lastGoodBreak < numCharsInLine)) {
+						const WrapCharClass classPrev = WrapClassOf(pdoc->GetCharacterAndWidth(
+							CharacterBoundary(lastGoodBreak, -1) + posLineStart, nullptr));
+						const WrapCharClass classNext = WrapClassOf(pdoc->GetCharacterAndWidth(
+							lastGoodBreak + posLineStart, nullptr));
+						const bool inToken =
+							((classPrev == WrapCharClass::Word) || (classPrev == WrapCharClass::Infix)) &&
+							((classNext == WrapCharClass::Word) || (classNext == WrapCharClass::Infix));
+						if (inToken) {
+							int tokenChars = 0;
+							Sci::Position pos = lastGoodBreak;
+							while (pos > 0) {
+								const Sci::Position start = CharacterBoundary(pos, -1);
+								const WrapCharClass cls = WrapClassOf(pdoc->GetCharacterAndWidth(start + posLineStart, nullptr));
+								if ((cls != WrapCharClass::Word) && (cls != WrapCharClass::Infix)) {
+									break;
+								}
+								tokenChars++;
+								if (tokenChars > WrapLongTokenChars) {
+									break;
+								}
+								pos = start;
+							}
+							if (tokenChars <= WrapLongTokenChars) {
+								pos = lastGoodBreak;
+								while (pos < numCharsInLine) {
+									const WrapCharClass cls = WrapClassOf(pdoc->GetCharacterAndWidth(pos + posLineStart, nullptr));
+									if ((cls != WrapCharClass::Word) && (cls != WrapCharClass::Infix)) {
+										break;
+									}
+									tokenChars++;
+									if (tokenChars > WrapLongTokenChars) {
+										break;
+									}
+									pos = CharacterBoundary(pos, 1);
+								}
+							}
+							if (tokenChars > WrapLongTokenChars) {
+								foundBreak = true;	// lastGoodBreak 保持为右边缘断点
+							}
+						}
 					}
-					if (IsBreakSpace(chars[pos - 1]) && !IsBreakSpace(chars[pos])) {
-						break;
+					if (!foundBreak) {
+						// 按相邻字符判定表向左回溯找最近的合法断点；样式边界不再作为断点。
+						// 字符解码必须传码点起始位置（前一字起始经 CharacterBoundary 回退，pos-1 是尾字节）。
+						Sci::Position pos = lastGoodBreak;
+						int chNext = pdoc->GetCharacterAndWidth(pos + posLineStart, nullptr);
+						while (pos > lastLineStart) {
+							const Sci::Position prevStart = CharacterBoundary(pos, -1);
+							const int chPrev = pdoc->GetCharacterAndWidth(prevStart + posLineStart, nullptr);
+							if (CanWrapBreakBetween(chPrev, chNext)) {
+								break;
+							}
+							chNext = chPrev;
+							pos = prevStart;
+						}
+						if (pos > lastLineStart) {
+							lastGoodBreak = pos;
+							foundBreak = true;
+						}
 					}
-					pos = CharacterBoundary(pos, -1);
-				}
-				if (pos > lastLineStart) {
-					lastGoodBreak = pos;
-					foundBreak = true;
+				} else {
+					// Wrap::WhiteSpace：保持上游「空白之后」判定（样式边界保留原样）
+					Sci::Position pos = lastGoodBreak;
+					while (pos > lastLineStart) {
+						// style boundary and space
+						if (wrapState != Wrap::WhiteSpace && (styles[pos - 1] != styles[pos])) {
+							break;
+						}
+						if (IsBreakSpace(chars[pos - 1]) && !IsBreakSpace(chars[pos])) {
+							break;
+						}
+						pos = CharacterBoundary(pos, -1);
+					}
+					if (pos > lastLineStart) {
+						lastGoodBreak = pos;
+						foundBreak = true;
+					}
 				}
 			}
 			if (!foundBreak) {
+				// qcnote 局部补丁：中文感知折行——回退时循环回退，直到断点后不再是闭符号/
+				// 粘连 Infix；退后段内无字符则不退（保证至少一个字符）
+				while ((wrapState == Wrap::Word) && (lastLineStart < lastGoodBreak) && (lastGoodBreak < numCharsInLine)) {
+					const WrapCharClass classNext = WrapClassOf(pdoc->GetCharacterAndWidth(
+						lastGoodBreak + posLineStart, nullptr));
+					bool retreat = (classNext == WrapCharClass::Close);
+					if (!retreat && (classNext == WrapCharClass::Infix)) {
+						const WrapCharClass classPrev = WrapClassOf(pdoc->GetCharacterAndWidth(
+							CharacterBoundary(lastGoodBreak, -1) + posLineStart, nullptr));
+						retreat = (classPrev == WrapCharClass::Word) || (classPrev == WrapCharClass::Ideo);
+					}
+					if (!retreat) {
+						break;
+					}
+					const Sci::Position retreated = CharacterBoundary(lastGoodBreak, -1);
+					if (retreated <= lastLineStart) {
+						break;
+					}
+					lastGoodBreak = retreated;
+				}
 				if (CpUtf8 == pdoc->dbcsCodePage) {
 					// Go back before a base character, commonly a letter as modifiers are after the letter they modify
 					const Sci::Position afterWrap = CharacterBoundary(lastGoodBreak, 1);

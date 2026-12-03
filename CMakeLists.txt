@@ -436,3 +436,15 @@ target_compile_definitions(test_platform PRIVATE UNICODE _UNICODE NOMINMAX WINVE
 target_include_directories(test_platform PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(test_platform PRIVATE Catch2::Catch2WithMain user32 advapi32 shell32)
 add_test(NAME platform COMMAND test_platform)
+
+# 自动换行中文感知折行（wrap 套件，需求 docs/需求文档/需求-自动换行中文感知折行.md）：
+# 直接调用 Scintilla 内部 WrapClassOf/CanWrapBreakBetween/LineLayout::WrapLine
+# （规则表驱动 + 合成字宽场景，TC-W-101..118），并驱动隐藏的真实 Scintilla 窗口
+# （WS_POPUP 从不显示，符合防扰约定，TC-W-201..203）。
+# 与 Scintilla TU 同 /std:c++20，直接包含 vendor/scintilla/src 内部头
+#（include/ 已由 scintilla_lib PUBLIC 传递）；无需 manifest（纯消息驱动，无 comctl 依赖）。
+add_executable(test_wrap tests/test_wrap.cpp)
+target_compile_options(test_wrap PRIVATE /std:c++20 /utf-8)
+target_include_directories(test_wrap PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/scintilla/src")
+target_link_libraries(test_wrap PRIVATE Catch2::Catch2WithMain scintilla_lib)
+add_test(NAME wrap COMMAND test_wrap)
