@@ -17,11 +17,11 @@ param(
 #     → 正常退出 → 重启断言 3 标签顺序/激活/逐文档光标/几何
 #     （ini [window]/[documents] 读取 + dump 采样的 GetWindowRect 双口径）。
 #   TC-I07 关闭现场还原：三阶段构造与断言——
-#     phase1：[A] + Ctrl+N 未命名1 键入内容 → 强杀（草稿落盘）；
-#     phase2：恢复得 [A, 未命名1@1]，叠加命令行 [A, B]（A 去重激活、B 尾部
-#       追加）→ 恰成 [文件A, 未命名1, 文件B] → Ctrl+Tab×2 激活未命名1 →
+#     phase1：[A] + Ctrl+N new-1 键入内容 → 强杀（草稿落盘）；
+#     phase2：恢复得 [A, new-1@1]，叠加命令行 [A, B]（A 去重激活、B 尾部
+#       追加）→ 恰成 [文件A, new-1, 文件B] → Ctrl+Tab×2 激活new-1 →
 #       强杀（会话记 uid@1 + activeUid；草稿续写落盘）；
-#     phase3：重启断言顺序 [A, 未命名1(带内容), B] 与激活=未命名1 还原
+#     phase3：重启断言顺序 [A, new-1(带内容), B] 与激活=new-1 还原
 #       （DEC-001/002 按位插入 + activeUid 三级优先一级）。
 #   TC-I08 autoIndent 会话持久化（需求「回车自动缩进」TC-012 进程级链路）：
 #     A 预设 [editor] autoIndent=false 会话 → 启动恢复 → 正常退出 →
@@ -68,11 +68,10 @@ if (-not (Test-Path $ExePath)) {
 }
 $ExePath = (Resolve-Path $ExePath).Path
 
-$TempRoot = 'D:\temp\aiRunner\opencode\qcnote-win32-rewrite-20261110183000\e2e-session-draft'
-if (-not $KeepTemp) {
-    Remove-Item -Recurse -Force $TempRoot -ErrorAction SilentlyContinue
-}
+$TempRoot = Join-Path ($env:QCNOTE_TEST_RUN_ROOT ?? 'D:\temp\aiRunner\opencode') "qcnote-session-draft-e2e-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Force -Path $TempRoot | Out-Null
+# 每次均独立并保留诊断文件；兼容 -KeepTemp，并显式输出保留位置。
+if ($KeepTemp) { Write-Output "temp-root: $TempRoot" }
 
 # ---------------- Win32 P/Invoke ----------------
 Add-Type -TypeDefinition @"
@@ -316,9 +315,9 @@ try {
 
     $p1 = Start-App $u05 $script:DumpPath
     $main1 = Wait-MainWindow $p1
-    Send-Command $main1 $CMD_NEW      # Ctrl+N 等价 → 未命名-1
+    Send-Command $main1 $CMD_NEW      # Ctrl+N 等价 → new-1
     $d = Get-DumpJson $main1
-    Assert-Cond 'I05/键入前：Ctrl+N 新建未命名-1' ($null -ne $d -and $d.documents.Count -eq 1 -and $d.documents[0].name -eq '未命名-1' -and $d.activeIndex -eq 0) `
+    Assert-Cond 'I05/键入前：Ctrl+N 新建new-1' ($null -ne $d -and $d.documents.Count -eq 1 -and $d.documents[0].name -eq 'new-1' -and $d.activeIndex -eq 0) `
         ("docs={0}" -f $(if ($d) { $d.documents.Count } else { -1 }))
     Type-Text $main1 $typed
     $d = Get-DumpJson $main1
@@ -336,7 +335,7 @@ try {
     $main2 = Wait-MainWindow $p2
     $d = Get-DumpJson $main2
     Assert-Cond 'I05/强杀重启：未命名带内容恢复 + ● + 激活' `
-        ($null -ne $d -and $d.documents.Count -eq 1 -and $d.documents[0].name -eq '未命名-1' -and
+        ($null -ne $d -and $d.documents.Count -eq 1 -and $d.documents[0].name -eq 'new-1' -and
          $d.documents[0].url -eq '' -and $d.documents[0].content -eq $typed -and
          $d.documents[0].modified -eq $true -and $d.activeIndex -eq 0) `
         ("docs={0} content='{1}' modified={2} active={3}" -f $d.documents.Count, $d.documents[0].content, $d.documents[0].modified, $d.activeIndex)
@@ -480,7 +479,7 @@ try {
     Stop-AppForce $p2
 
     # ================================================================
-    Write-Host "`n=== TC-I07 关闭现场还原（[A, 未命名1, B] 活动=未命名1）==="
+    Write-Host "`n=== TC-I07 关闭现场还原（[A, new-1, B] 活动=new-1）==="
     # ================================================================
     $u07 = Join-Path $TempRoot 'i07-user'
     $mixText = 'mix-draft-未命名内容-7'
@@ -492,31 +491,31 @@ try {
     # phase1：[A] + Ctrl+N + 键入 → 强杀（草稿落盘）
     $p1 = Start-App $u07 $script:DumpPath @($fileA)
     $main1 = Wait-MainWindow $p1
-    Send-Command $main1 $CMD_NEW   # Ctrl+N 等价 → [A, 未命名-1]，活动=未命名-1
+    Send-Command $main1 $CMD_NEW   # Ctrl+N 等价 → [A, new-1]，活动=new-1
     Type-Text $main1 $mixText
     $d = Get-DumpJson $main1
-    Assert-Cond 'I07/phase1 现场：[A, 未命名-1(带内容)] 活动=未命名-1' `
+    Assert-Cond 'I07/phase1 现场：[A, new-1(带内容)] 活动=new-1' `
         ($d.documents.Count -eq 2 -and (Url-Norm $d.documents[0].url) -eq (Url-Norm $fileA) -and
-         $d.documents[1].name -eq '未命名-1' -and $d.documents[1].content -eq $mixText -and $d.activeIndex -eq 1) `
+         $d.documents[1].name -eq 'new-1' -and $d.documents[1].content -eq $mixText -and $d.activeIndex -eq 1) `
         ("docs={0} active={1}" -f $d.documents.Count, $d.activeIndex)
     Start-Sleep -Milliseconds 1600   # 草稿 1s 防抖落盘
     Stop-AppForce $p1
 
-    # phase2：恢复 [A, 未命名1@1] + 参数 [A, B]（A 去重、B 追加）→ [A, U1, B]；
+    # phase2：恢复 [A, new-1@1] + 参数 [A, B]（A 去重、B 追加）→ [A, U1, B]；
     #         Ctrl+Tab×2 激活 U1 → 强杀（会话记 uid@1 + activeUid；草稿续写）
     $p2 = Start-App $u07 $script:DumpPath @($fileA, $fileB)
     $main2 = Wait-MainWindow $p2
     $d = Get-DumpJson $main2
-    Assert-Cond 'I07/phase2 现场：[A, 未命名1(带内容), B] 活动=末开 B' `
+    Assert-Cond 'I07/phase2 现场：[A, new-1(带内容), B] 活动=末开 B' `
         ($d.documents.Count -eq 3 -and
          (Url-Norm $d.documents[0].url) -eq (Url-Norm $fileA) -and
-         $d.documents[1].name -eq '未命名-1' -and $d.documents[1].content -eq $mixText -and
+         $d.documents[1].name -eq 'new-1' -and $d.documents[1].content -eq $mixText -and
          (Url-Norm $d.documents[2].url) -eq (Url-Norm $fileB) -and $d.activeIndex -eq 2) `
         ("docs={0} active={1}" -f $d.documents.Count, $d.activeIndex)
     Send-Command $main2 $CMD_NEXTTAB   # Ctrl+Tab 等价：2 → 0
-    Send-Command $main2 $CMD_NEXTTAB   # Ctrl+Tab 等价：0 → 1（未命名1）
+    Send-Command $main2 $CMD_NEXTTAB   # Ctrl+Tab 等价：0 → 1（new-1）
     $d = Get-DumpJson $main2
-    Assert-Cond 'I07/phase2 活动=未命名1（uid 会话将记 activeUid）' ($d.activeIndex -eq 1)
+    Assert-Cond 'I07/phase2 活动=new-1（uid 会话将记 activeUid）' ($d.activeIndex -eq 1)
     Start-Sleep -Milliseconds 1600   # 恢复种子续写（1s）+ 会话防抖（500ms）
     Stop-AppForce $p2
 
@@ -535,10 +534,10 @@ try {
     $p3 = Start-App $u07 $script:DumpPath
     $main3 = Wait-MainWindow $p3
     $d = Get-DumpJson $main3
-    Assert-Cond 'I07/重启：顺序 [A, 未命名1(带内容●), B] + 激活=未命名1' `
+    Assert-Cond 'I07/重启：顺序 [A, new-1(带内容●), B] + 激活=new-1' `
         ($d.documents.Count -eq 3 -and
          (Url-Norm $d.documents[0].url) -eq (Url-Norm $fileA) -and
-         $d.documents[1].name -eq '未命名-1' -and $d.documents[1].content -eq $mixText -and
+         $d.documents[1].name -eq 'new-1' -and $d.documents[1].content -eq $mixText -and
          $d.documents[1].modified -eq $true -and $d.documents[1].url -eq '' -and
          (Url-Norm $d.documents[2].url) -eq (Url-Norm $fileB) -and
          $d.activeIndex -eq 1) `

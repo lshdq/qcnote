@@ -13,6 +13,34 @@
 
 using namespace ui;
 
+TEST_CASE("文档列表忙态仅禁用清单入口，动态提供取消；普通打开不变", "[menu]") {
+    MainMenuState state{};
+    const auto idle = BuildMainMenu(state);
+    const int idleFile = idle.item(0, 0).submenu;
+    REQUIRE(idle.itemCount(idleFile) == 11);
+    CHECK(idle.item(idleFile, 9).enabled);
+    CHECK(idle.item(idleFile, 10).enabled);
+    state.documentListOperation = true;
+    const auto busy = BuildMainMenu(state);
+    const int file = busy.item(0, 0).submenu;
+    REQUIRE(busy.itemCount(file) == 12);
+    CHECK(busy.item(file, 9).command == Command::OpenDocumentList);
+    CHECK_FALSE(busy.item(file, 9).enabled);
+    CHECK(busy.item(file, 10).command == Command::SaveDocumentList);
+    CHECK_FALSE(busy.item(file, 10).enabled);
+    CHECK(busy.item(file, 11).command == Command::CancelDocumentList);
+    CHECK(busy.item(file, 11).enabled);
+    CHECK(busy.item(file, 1).enabled);
+    CHECK(busy.item(file, 1).command == idle.item(idleFile, 1).command);
+    CHECK(busy.item(file, 1).shortcut == L"Ctrl+O");
+    state.documentListOperation = false;
+    const auto finished = BuildMainMenu(state);
+    const int finishedFile = finished.item(0, 0).submenu;
+    CHECK(finished.itemCount(finishedFile) == 11);
+    CHECK(finished.item(finishedFile, 9).enabled);
+    CHECK(finished.item(finishedFile, 10).enabled);
+}
+
 // ---------------------------------------------------------------------------
 // MenuModel：结构构建与 N 级级联
 // ---------------------------------------------------------------------------
@@ -141,9 +169,9 @@ TEST_CASE("主菜单结构（E1）默认无文档状态", "[menu][mainmenu]") {
     CHECK(m.item(0, 6).command == Command::Quit);
     CHECK(m.item(0, 6).enabled);
 
-    // 文件菜单：五项 + 分隔线 + 编码▸ + 语言▸（代码着色 T3）
+    // 文件菜单：五项 + 编码/语言组 + 独立的清单命令。
     const int file = m.item(0, 0).submenu;
-    REQUIRE(m.itemCount(file) == 8);
+    REQUIRE(m.itemCount(file) == 11);
     CHECK(m.item(file, 0).text == L"新建");
     CHECK(m.item(file, 0).shortcut == L"Ctrl+N");
     CHECK(m.item(file, 0).command == Command::NewDocument);
@@ -159,6 +187,13 @@ TEST_CASE("主菜单结构（E1）默认无文档状态", "[menu][mainmenu]") {
     CHECK(m.item(file, 6).text == L"编码");
     CHECK(m.item(file, 7).kind == MenuItem::Kind::Submenu);
     CHECK(m.item(file, 7).text == L"语言");
+    CHECK(m.item(file, 8).kind == MenuItem::Kind::Separator);
+    CHECK(m.item(file, 9).text == L"打开文档列表…");
+    CHECK(m.item(file, 9).command == Command::OpenDocumentList);
+    CHECK(m.item(file, 9).enabled);
+    CHECK(m.item(file, 10).text == L"保存文档列表…");
+    CHECK(m.item(file, 10).command == Command::SaveDocumentList);
+    CHECK(m.item(file, 10).enabled);
 
     // 无文档：文档相关项置灰（M2 接状态源后翻转）；语言组同样级联置灰
     CHECK(m.item(file, 0).enabled);  // 新建

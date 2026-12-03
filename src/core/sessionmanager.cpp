@@ -96,6 +96,7 @@ SessionData SessionManager::buildSessionData(const DocumentManager& manager) {
             entry.url = doc->url();
             entry.cursor = doc->cursorPosition();
             entry.encoding = doc->encoding();
+            entry.fromDocumentList = doc->fromDocumentList();
         } else {
             entry.uid = doc->uid(); // 未命名：仅记 uid（光标随草稿条目恢复）
         }
@@ -127,6 +128,8 @@ bool SessionManager::persistNow(const std::filesystem::path& iniPath, const Sess
             // 编码一律写（含 utf8）：重启后按记忆编码打开，避免自动识别反复误判
             ini.setValue(kDocumentsSection, prefix + "encoding",
                          encodingKey(entry.encoding.value_or(TextEncoding::Utf8)));
+            if (entry.fromDocumentList)
+                ini.setValue(kDocumentsSection, prefix + "fromDocumentList", "true");
         } else if (!entry.uid.empty()) {
             ini.setValue(kDocumentsSection, prefix + "uid", entry.uid);
         }
@@ -213,7 +216,10 @@ SessionData SessionManager::parseSession(const std::filesystem::path& iniPath, F
             entry.url = urlValueToPath(*urlRaw);
             if (entry.url.empty())
                 continue; // 防御：解码失败视为坏条目
-            if (probe && !probe(entry.url))
+            entry.fromDocumentList =
+                parseBool(ini->value(kDocumentsSection, prefix + "fromDocumentList").value_or(""));
+            // 清单来源只在窗口消息循环后的后台恢复，不提前探测。
+            if (!entry.fromDocumentList && probe && !probe(entry.url))
                 continue; // 缺失/目录/不可访问：静默跳过（存在性预检）
             if (auto raw = ini->value(kDocumentsSection, prefix + "cursor")) {
                 if (auto parsed = parseInt(*raw))

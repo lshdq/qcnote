@@ -141,6 +141,18 @@ void Document::setContent(std::string content) {
         onModifiedChanged();
 }
 
+void Document::setRestoredUntitledContent(std::string content) {
+    if (!m_url.empty() || !m_content.empty() || !content.empty()) {
+        setContent(std::move(content));
+        return;
+    }
+    const bool wasModified = modified();
+    m_unsavedEmptyDraft = true;
+    // 不伪造正文变更；恢复调用方为同值空草稿显式安排缓存。
+    if (!wasModified && onModifiedChanged)
+        onModifiedChanged();
+}
+
 std::size_t Document::charCount() const {
     // 惰性缓存：状态栏经 SCN_UPDATEUI 每帧采样，全文档 O(N) 扫描只在内容
     // 真正变化后的首次采样发生（选区拖拽逐帧路径零扫描）
@@ -153,7 +165,7 @@ std::size_t Document::charCount() const {
 }
 
 bool Document::modified() const {
-    return m_content != m_baseline;
+    return m_unsavedEmptyDraft || m_content != m_baseline;
 }
 
 std::string Document::baselineHash() const {
@@ -162,9 +174,10 @@ std::string Document::baselineHash() const {
 }
 
 void Document::markSaved() {
-    if (m_baseline == m_content)
+    if (!modified())
         return; // 已是干净态：基线不重置（内容未变），不通知
     m_baseline = m_content;
+    m_unsavedEmptyDraft = false;
     if (onModifiedChanged)
         onModifiedChanged(); // 脏→干净翻转
 }
@@ -181,6 +194,7 @@ void Document::applyLoadedState(std::filesystem::path url, std::string content, 
     }
     // 基线重置为本次加载内容：磁盘是事实之源，加载后必为干净态
     m_baseline = std::move(content);
+    m_unsavedEmptyDraft = false;
     setLineEnding(ending);
     setEncoding(encoding);
     setHasBom(hasBom);

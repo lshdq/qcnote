@@ -85,52 +85,65 @@ std::vector<Finding> ExternalChangeMonitor::poll(const std::vector<Document*>& d
         if (!sampled)
             continue; // 查询失败：本轮跳过，快照/状态不变（TC-005：不误报删除）
 
-        Snapshot* snapshot = snapshotFor(doc->uid());
-        if (snapshot == nullptr || snapshot->url != url) {
-            // DEC-005 自动建立/重建（openPath/saveAs/rename 兜底）：本轮只采样
-            // 建快照，不判定不产出 finding（url 变化 = 新基线，旧删除态/决策失效）
-            resetSnapshot(*doc, *sampled);
-            continue;
-        }
-
-        if (*sampled == snapshot->stat)
-            continue; // stat 未变：零内容 IO（TC-002）；删除态同采样不重复报
-
-        if (!sampled->exists) {
-            // 确认不存在（快照存在 → 真实删除，含恢复后的再次删除）
-            snapshot->stat = *sampled;
-            snapshot->acknowledged = false; // 文件消亡：旧 stat 版本决策失效（DEC-006）
-            snapshot->ackStat = {};
-            if (!snapshot->deletedReported) {
-                snapshot->deletedReported = true;
-                findings.push_back(Finding{doc, Verdict::Deleted});
-            }
-            continue; // 已处于删除态：不重复报（UI 只提示一次）
-        }
-
-        // 文件存在且 stat 变化 → 第二级内容判定（唯一产生内容 IO 的路径）
-        const bool restoredFromMissing = !snapshot->stat.exists; // 不存在 → 存在
-        const bool contentMatches = contentMatchesBaseline(url, *doc);
-        snapshot->stat = *sampled; // 快照推进（touch/已决策版本防每轮重读）
-
-        if (contentMatches) {
-            if (restoredFromMissing && snapshot->deletedReported) {
-                snapshot->deletedReported = false;                  // 删除提示态解除
-                findings.push_back(Finding{doc, Verdict::Restored}); // TC-006 静默复原
-            }
-            // 其余（touch 内容同 / 未提示过的缺失→出现）：静默无 finding（TC-003）
-            continue;
-        }
-
-        // 内容 != 基线 → Modified 管线（删除后恢复为不同内容亦走此路，TC-007：
-        // 不遗漏决策，UI 按干净/脏管线处理）
-        if (restoredFromMissing && snapshot->deletedReported)
-            snapshot->deletedReported = false; // 文件已回，删除提示不再有意义
-        if (snapshot->acknowledged && *sampled == snapshot->ackStat)
-            continue; // DEC-004：已决策的同 stat 版本不重复产出（「保留修改」）
-        findings.push_back(Finding{doc, Verdict::Modified});
+        if (const auto verdict = observe(*doc, *sampled,
+                                        [&] { return contentMatchesBaseline(url, *doc); }))
+            findings.push_back(Finding{doc, *verdict});
     }
     return findings;
+}
+
+std::optional<FileStatSample> ExternalChangeMonitor::currentSample(const Document& doc) const {
+    const auto it = m_snapshots.find(doc.uid());
+    if (it == m_snapshots.end() || it->second.url != doc.url())
+        return std::nullopt;
+    return it->second.stat;
+}
+
+std::optional<Verdict> ExternalChangeMonitor::observeSample(
+    const Document& doc, FileStatSample sample, bool contentMatches, bool compareWithoutSnapshot) {
+    sample = normalizeSample(sample);
+    // 导入文档保存/重载清除的是 stat 记录，不是已知的文档磁盘内容。
+    if (compareWithoutSnapshot && !currentSample(doc)) {
+        if (sample.exists && !contentMatches) {
+            resetSnapshot(doc, sample);
+            return Verdict::Modified;
+        }
+        if (!sample.exists)
+            resetSnapshot(doc, FileStatSample{true, 0, 0}); // 已打开的文件已知曾经存在
+    }
+    return observe(doc, sample, [contentMatches] { return contentMatches; });
+}
+
+std::optional<Verdict> ExternalChangeMonitor::observe(
+    const Document& doc, FileStatSample sample, const std::function<bool()>& contentMatches) {
+    Snapshot* snapshot = snapshotFor(doc.uid());
+    if (!snapshot || snapshot->url != doc.url()) {
+        resetSnapshot(doc, sample);
+        return std::nullopt;
+    }
+    if (sample == snapshot->stat)
+        return std::nullopt;
+    if (!sample.exists) {
+        snapshot->stat = sample;
+        snapshot->acknowledged = false;
+        snapshot->ackStat = {};
+        if (!snapshot->deletedReported) {
+            snapshot->deletedReported = true;
+            return Verdict::Deleted;
+        }
+        return std::nullopt;
+    }
+
+    const bool restored = !snapshot->stat.exists && snapshot->deletedReported;
+    const bool matches = contentMatches();
+    snapshot->stat = sample;
+    if (restored)
+        snapshot->deletedReported = false;
+    if (matches)
+        return restored ? std::optional{Verdict::Restored} : std::nullopt;
+    if (snapshot->acknowledged && sample == snapshot->ackStat)
+        return std::nullopt;
+    return Verdict::Modified;
 }
 
 } // namespace core

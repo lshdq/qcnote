@@ -26,7 +26,7 @@ if (-not (Test-Path $ExePath)) {
 }
 $ExePath = (Resolve-Path $ExePath).Path
 
-$workDir = 'D:\temp\aiRunner\opencode\qcnote-win32-rewrite-20261110183000\selftest-doc'
+$workDir = Join-Path ($env:QCNOTE_TEST_RUN_ROOT ?? 'D:\temp\aiRunner\opencode') "qcnote-doc-selftest-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Force -Path $workDir | Out-Null
 
 # 启动参数测试文件（UTF-8 无 BOM、LF；内容与 exe 内 --selftest-doc 阶段 0 断言一致）

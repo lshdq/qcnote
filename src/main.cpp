@@ -79,20 +79,32 @@
 #include <imm.h>       // IMN_* 常量（IME 消息注入自查；不调用 IMM 函数）
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "Scintilla.h"  // Scintilla_RegisterClasses：静态链接时替代 DLL 自注册
 
 #include "core/document.h"
+#include "core/documentlist.h"
 #include "core/documentmanager.h"
 #include "core/externalchangemonitor.h"
 #include "core/format.h"
@@ -166,6 +178,7 @@ constexpr UINT kMsgFileWatchSelftestStage = WM_APP + 12;
 // 文档列表面板自测阶段推进（--selftest-doclist；+13 在 +10/+11/+12 已占编号
 // 之外顺延，与既有自测模式互斥不并发；MenuHost 只透传 +0..+9，不受影响）
 constexpr UINT kMsgDocListSelftestStage = WM_APP + 13;
+constexpr UINT kMsgListIoSelftest = WM_APP + 15;  // 仅 --headless --selftest-list-io
 
 // 主窗口宿主 timer id 分配（tabs.cpp / tabs.h / toolbar.h / statusbar.h /
 // doclist.h 同源约定，单窗口内必须互斥，否则 WM_TIMER 互相误路由）：
@@ -183,6 +196,8 @@ static_assert(kTimerForwardDrainRetry >= 5,
 // 每 tick 对活动文档跑一轮检测（PollActiveDocumentNow）；切换标签/窗口激活的
 // 立即检测不经此定时器。恢复期/模态期间 tick 内跳过检测（防重入）
 constexpr UINT_PTR kTimerFileWatch = 7;
+constexpr UINT_PTR kTimerDocumentListIo = 11;  // UI 收口轮询（worker 不持有任何 HWND）
+constexpr UINT_PTR kTimerListSessionRestore = 12;
 
 ui::TitleBar g_titleBar;
 // 标题栏窗口控制按钮「按下会话」（防点击穿透，方案 A）：按下只记录 + SetCapture，
@@ -264,6 +279,62 @@ int g_watchIntervalMs = 1000;  // 轮询间隔（--watch-interval-ms=<n> 测试�
 // 触发（光标每次移动都发 metadata 事件），无条件刷新会在打字期间逐键重置快照
 // 吸收外部改动——按 url 变化才刷新（DEC-010）
 std::unordered_map<std::string, std::filesystem::path> g_fileWatchLastUrl;
+struct ImportedWatchState {
+    std::uint64_t revision = 0;
+    std::optional<core::FileStatSample> warnedUnreadable;
+};
+std::unordered_map<std::string, ImportedWatchState> g_importedWatches;
+std::uint64_t g_importedWatchRevision = 0;
+void RefreshFileWatchBaseline(core::Document& doc);
+void InvalidateImportedWatch(core::Document* doc) {
+    if (!doc) return;
+    const auto found = g_importedWatches.find(doc->uid());
+    if (found != g_importedWatches.end()) {
+        g_fileWatch.forget(doc->uid());
+        found->second.revision = ++g_importedWatchRevision;
+        found->second.warnedUnreadable.reset();
+    }
+}
+void RegisterImportedWatch(core::Document& doc, const std::optional<core::FileStatSample>& stat) {
+    try {
+        g_fileWatchLastUrl.emplace(doc.uid(), doc.url());
+        g_importedWatches.emplace(doc.uid(), ImportedWatchState{++g_importedWatchRevision});
+        if (stat)
+            (void)g_fileWatch.observeSample(doc, *stat, true);
+    } catch (...) {
+        g_fileWatch.forget(doc.uid());
+        g_fileWatchLastUrl.erase(doc.uid());
+        g_importedWatches.erase(doc.uid());
+        throw;
+    }
+}
+std::filesystem::path g_listIoSelftestDir;  // 非空且 headless 才启用
+bool ListIoSelftestActive() { return g_headless && !g_listIoSelftestDir.empty(); }
+bool g_listIoTestPersist = false;
+bool g_listIoTestHoldRestore = false;
+std::shared_ptr<void> g_restoreTestGate;
+std::optional<std::filesystem::path> g_listIoTestOpenPath;
+int g_listIoTestDraftChoice = 0; // Esc/稍后
+std::size_t g_listIoDraftConflicts = 0;
+
+struct DeferredListRestore {
+    core::SessionDocumentEntry entry;
+    std::deque<std::filesystem::path> draftFiles;
+};
+std::deque<DeferredListRestore> g_deferredListRestores;
+// 已选择稍后处理的项只参与持久化，不进本次待处理队列。
+std::vector<core::SessionDocumentEntry> g_postponedListRestores;
+struct DeferredDraftHandoff {
+    core::SessionDocumentEntry entry;
+    std::shared_ptr<const bool> retired;
+};
+std::vector<DeferredDraftHandoff> g_deferredDraftHandoffs;
+std::unordered_map<std::string, int> g_startupTabPositions;
+std::optional<std::filesystem::path> g_deferredSessionActive;
+bool g_deferredActiveSatisfied = false;
+int g_deferredActivePosition = -1;
+std::uint64_t g_activeChangeRevision = 0;
+std::uint64_t g_deferredActiveRevision = 0;
 
 // —— M1-2 菜单自动化验证（--selftest-menu=<结果文件>）状态 ——
 bool g_selftestMenu = false;
@@ -338,9 +409,11 @@ int g_docListStage = 0;
 bool SelftestModeActive() {
     return g_selftestMenu || g_selftestTabs || g_selftestDoc || g_selftestSearch ||
            g_selftestTheme || g_selftestNumbering || g_selftestFileWatch ||
-           g_selftestDocList;
+           g_selftestDocList || ListIoSelftestActive();
 }
 bool PersistenceActive() {
+    if (ListIoSelftestActive() && g_listIoTestPersist && !g_userDirOverride.empty())
+        return true;
     return !SelftestModeActive();
 }
 
@@ -368,9 +441,52 @@ std::filesystem::path ExePathOf() {
 
 /// 立即落盘当前会话（文档 + normal 几何 + 最大化标志 + wordWrap/lineNumbers/
 /// autoIndent/darkTheme/docListVisible/docListWidth + fontName/fontSize）
+std::size_t DeferredListPosition(int position) {
+    std::size_t afterLastAnchor = 0;
+    for (std::size_t i = 0; i < g_docManager.documentCount(); ++i) {
+        const auto found = g_startupTabPositions.find(g_docManager.documentAt(i)->uid());
+        if (found == g_startupTabPositions.end()) continue;
+        if (found->second > position) return i;
+        afterLastAnchor = i + 1;
+    }
+    return afterLastAnchor;
+}
+
+bool SameSessionPath(const std::filesystem::path& a, const std::filesystem::path& b) {
+    return a.lexically_normal().make_preferred() == b.lexically_normal().make_preferred();
+}
+
 void PersistSessionNow() {
     if (!PersistenceActive()) return;
     core::SessionData data = core::SessionManager::buildSessionData(g_docManager);
+    // 未读、取消或明确稍后处理的条目仍属于会话，按原位置锚点补回。
+    std::size_t inserted = 0;
+    const auto retain = [&](const core::SessionDocumentEntry& pending) {
+        const auto present = std::find_if(data.documents.begin(), data.documents.end(),
+            [&](const auto& entry) {
+                return !entry.url.empty() && SameSessionPath(entry.url, pending.url);
+            });
+        if (present != data.documents.end()) {
+            present->fromDocumentList = true; // 用户在后台恢复前已自行打开
+            return;
+        }
+        const auto index = DeferredListPosition(pending.position) + inserted++;
+        data.documents.insert(data.documents.begin() + static_cast<std::ptrdiff_t>(index), pending);
+        if (g_deferredSessionActive && g_activeChangeRevision == g_deferredActiveRevision
+            && SameSessionPath(pending.url, *g_deferredSessionActive)) {
+            data.activeUrl = pending.url;
+            data.activeUid.reset();
+        }
+    };
+    std::erase_if(g_deferredDraftHandoffs, [](const auto& handoff) { return *handoff.retired; });
+    std::vector<const core::SessionDocumentEntry*> references;
+    for (const auto& handoff : g_deferredDraftHandoffs) references.push_back(&handoff.entry);
+    for (const auto& postponed : g_postponedListRestores) references.push_back(&postponed);
+    for (const auto& pending : g_deferredListRestores) references.push_back(&pending.entry);
+    std::stable_sort(references.begin(), references.end(),
+                     [](auto a, auto b) { return a->position < b->position; });
+    for (const auto* entry : references) retain(*entry);
+    if (references.empty()) g_startupTabPositions.clear();
     data.window = g_lastNormal;
     data.window->maximized = g_lastMaximized;
     data.wordWrap = g_wordWrap;
@@ -529,8 +645,8 @@ void RefreshStatusBar() {
     g_statusBar.update(d);
 }
 
-// Tab 数据 = 管理器文档列表快照（displayName + modified + hasPath——hasPath
-// 驱动右键菜单「文件重命名…/打开所在文件夹」可用性）
+// Tab 数据 = 管理器文档列表快照。图标从 displayName 分类；
+// hasPath 驱动右键菜单「文件重命名…/打开所在文件夹」可用性。
 void RefreshTabsFromManager() {
     std::vector<ui::TabItem> items;
     for (core::Document* doc : g_docManager.documents()) {
@@ -601,6 +717,7 @@ void PollActiveDocumentNow();
 void UpdateContentLayout(HWND hwnd);
 
 void OnActiveDocumentChanged() {
+    ++g_activeChangeRevision;
     RefreshAllAfterActiveChanged();
     // M4 会话：活动标签变化 → 防抖记忆
     TriggerSessionSave();
@@ -624,7 +741,7 @@ void OnDocumentModifiedChanged(core::Document* doc) {
     // 刷新基线快照（防自触发，DEC-005 事件订阅分支）。filewatch 不属于持久化，
     // 不加 PersistenceActive 条件；恢复期跳过（首个 poll 兜底建快照）
     if (!g_restoring && !doc->modified() && !doc->url().empty()) {
-        g_fileWatch.refreshBaseline(*doc);
+        RefreshFileWatchBaseline(*doc);
     }
 }
 void OnDocumentContentChanged(core::Document* doc) {
@@ -647,6 +764,7 @@ void OnDocumentContentChanged(core::Document* doc) {
 }
 void OnDocumentMetadataChanged(core::Document* doc) {
     const int idx = IndexOfDocument(doc);
+    // 另存为/改名更新 basename；Tab 与列表重新绘制时按新显示名取图标。
     if (idx >= 0) g_tabs.setDisplayName(idx, doc->displayName());
     // 文档列表面板：显示名 + 路径翻转（未命名→另存为/重命名）同步——tooltip
     // 文本与右键菜单「文件重命名…/打开所在文件夹」可用性随 hasPath 联动
@@ -676,7 +794,7 @@ void OnDocumentMetadataChanged(core::Document* doc) {
         std::filesystem::path& last = g_fileWatchLastUrl[doc->uid()];
         if (last != doc->url()) {
             last = doc->url();
-            g_fileWatch.refreshBaseline(*doc);
+            RefreshFileWatchBaseline(*doc);
         }
     }
 }
@@ -877,6 +995,10 @@ DWORD DefaultTextFilterIndex() {
 }
 
 std::vector<std::filesystem::path> ShowOpenFileDialog() {
+    if (ListIoSelftestActive() && g_listIoTestOpenPath) {
+        auto path = std::exchange(g_listIoTestOpenPath, std::nullopt);
+        return {std::move(*path)}; // 仅替代文件选择，后续走实际 Ctrl+O 命令
+    }
     std::vector<std::filesystem::path> paths;
     std::wstring filter = BuildFileDialogFilter();
     auto buffer = std::make_unique_for_overwrite<wchar_t[]>(32768);  // 多选缓冲
@@ -985,6 +1107,336 @@ std::optional<std::filesystem::path> ShowRenameFileDialog(const core::Document* 
 // 命令实现（A1 全链路）
 // ---------------------------------------------------------------------------
 
+// 清单对话框和后台读取时使用现有模态门禁（单实例转发排队、关闭及轮询不重入）。
+struct DocumentListModalScope {
+    DocumentListModalScope() : previous(std::exchange(g_fileDialogOpen, true)) {}
+    ~DocumentListModalScope() { g_fileDialogOpen = previous; }
+    const bool previous;
+};
+
+std::optional<std::filesystem::path> ShowDocumentListFileDialog(bool save) {
+    if (ListIoSelftestActive()) {
+        if (save) return g_listIoSelftestDir / L"saved.qcnote-list";
+        return g_listIoSelftestDir / L"input.qcnote-list";
+    }
+    constexpr wchar_t filter[] = L"qcnote 文档列表 (*.qcnote-list)\0*.qcnote-list\0";
+    auto buffer = std::make_unique_for_overwrite<wchar_t[]>(32768);
+    buffer[0] = L'\0';
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_mainWindow;
+    ofn.lpstrFilter = filter;
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = buffer.get();
+    ofn.nMaxFile = 32768;
+    ofn.lpstrTitle = save ? L"保存文档列表" : L"打开文档列表";
+    // 不依赖 OPENFILENAME 对长默认扩展名的旧兼容行为；保存选择返回后自行补全。
+    // 刻意不请求覆盖确认：核心层只允许创建新文件。
+    ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    if (save)
+        ofn.Flags |= OFN_NOTESTFILECREATE;
+    else
+        ofn.Flags |= OFN_FILEMUSTEXIST;
+
+    DWORD dialogError = 0;
+    {
+        const DocumentListModalScope modal;
+        if (save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn)) {
+            std::filesystem::path picked(buffer.get());
+            if (save && !picked.has_extension())
+                picked += core::kDocumentListExtension;
+            return picked;
+        }
+        dialogError = CommDlgExtendedError();
+    }
+    if (dialogError) {
+        ShowErrorDialog(ofn.lpstrTitle,
+                        L"无法打开文件对话框（错误码 " + std::to_wstring(dialogError) + L"）。");
+    } else {
+        FocusActiveEditor();
+    }
+    return std::nullopt;
+}
+
+// worker 持有输入和唯一写入权；ready (release/acquire) 发布完成结果。UI 取消只
+// request_stop 并丢掉共享引用。线程池回调无管理器、窗口或 UI 全局变量。
+template <typename Result>
+struct DetachedUiWork {
+    std::stop_source stop;
+    std::atomic_bool ready{false};
+    std::optional<Result> value;
+};
+
+template <typename Work, typename Result = std::invoke_result_t<Work&, std::stop_token>>
+struct DetachedUiContext {
+    std::shared_ptr<DetachedUiWork<Result>> result;
+    Work work;
+    static VOID CALLBACK run(PTP_CALLBACK_INSTANCE instance, PVOID raw) noexcept {
+        std::unique_ptr<DetachedUiContext> job(static_cast<DetachedUiContext*>(raw));
+        CallbackMayRunLong(instance);
+        try {
+            if (!job->result->stop.stop_requested())
+                job->result->value.emplace(job->work(job->result->stop.get_token()));
+        } catch (...) {
+            // 空 value = 意外错误；回调边界不向 Win32 泄漏异常。
+        }
+        job->result->ready.store(true, std::memory_order_release);
+    }
+};
+
+template <typename Work>
+auto StartDetachedUiWork(Work work) {
+    using Result = std::invoke_result_t<Work&, std::stop_token>;
+    using Context = DetachedUiContext<Work, Result>;
+    auto shared = std::make_shared<DetachedUiWork<Result>>();
+    // 投递成功后回调随时可释放 context（包括 TrySubmit 返回前）。
+    auto* context = new Context{shared, std::move(work)};
+    if (!TrySubmitThreadpoolCallback(&Context::run, context, nullptr)) {
+        delete context;
+        throw std::runtime_error("background worker unavailable");
+    }
+    return shared;
+}
+
+struct ListWriteResult {
+    std::expected<void, core::StorageError> written;
+    std::size_t skipped;
+};
+using ListReadResult = std::expected<core::DocumentList, core::StorageError>;
+using ListIoResult = std::variant<ListReadResult, core::DocumentListMerge, ListWriteResult>;
+std::shared_ptr<DetachedUiWork<ListIoResult>> g_listWorker;
+// 单槽背压：若取消时仍有阻塞中的系统 I/O，不在其后无限启动更多后台工作。
+std::weak_ptr<DetachedUiWork<ListIoResult>> g_listWorkerInFlight;
+std::optional<core::DocumentListMerge> g_listPendingCommit;
+std::vector<core::OpenError> g_listFailures;
+bool g_listWriting = false;
+
+bool g_listIoTestAllow = false;
+unsigned g_listIoTestConfirmationCount = 0;
+std::wstring g_listIoTestNotice;
+
+void ListIoNotice(std::wstring_view title, std::wstring_view message) noexcept {
+    try {
+        if (ListIoSelftestActive()) {
+            g_listIoTestNotice.assign(title);
+            g_listIoTestNotice.append(L"：").append(message);
+        } else {
+            ShowErrorDialog(std::wstring(title), std::wstring(message));
+        }
+    } catch (...) {
+        OutputDebugStringW(L"[qcnote] document list notice unavailable.\n");
+    }
+}
+
+bool ConfirmDocumentList() {
+    if (ListIoSelftestActive()) {
+        ++g_listIoTestConfirmationCount;
+        return g_listIoTestAllow;
+    }
+    ui::DialogSpec confirm;
+    confirm.title = L"打开此文档列表？";
+    confirm.message = L"列表引用的文件可能经过网络。请仅打开受信任的列表。"
+                      L"取消不会打开其中任何文件。";
+    confirm.buttons = {{L"继续打开", 1, false}, {L"取消", 0, true}};
+    const bool accepted = g_dialogHost.showModal(g_mainWindow, confirm) == 1;
+    FocusActiveEditor();
+    return accepted;
+}
+
+template <typename Work>
+void StartDocumentListWork(Work work) {
+    if (!SetTimer(g_mainWindow, kTimerDocumentListIo, 30, nullptr))
+        throw std::runtime_error("document list timer unavailable");
+    g_listWorker = StartDetachedUiWork(std::move(work));
+    g_listWorkerInFlight = g_listWorker;
+    g_menuState.documentListOperation = true;
+}
+
+void EndDocumentListWork(bool userCancelled = false) {
+    const bool writing = g_listWriting;
+    if (g_listWorker) g_listWorker->stop.request_stop();
+    g_listWorker.reset();
+    g_listPendingCommit.reset();
+    g_listFailures.clear();
+    g_listWriting = false;
+    g_menuState.documentListOperation = false;
+    if (g_mainWindow) KillTimer(g_mainWindow, kTimerDocumentListIo);
+    if (userCancelled) {
+        if (writing) {
+            ListIoNotice(L"已请求取消保存",
+                         L"若已开始原子提交，新列表仍可能创建；已有文件不会被覆盖。");
+        } else {
+            ListIoNotice(L"已取消打开文档列表", L"已追加的标签保留，其余条目不再打开。");
+        }
+    }
+}
+
+bool CanStartDocumentListWork() {
+    if (g_menuState.documentListOperation || g_menuState.documentListRestore) return false;
+    if (!g_listWorkerInFlight.expired()) {
+        ListIoNotice(L"文档列表", L"上一项操作仍在退出，请稍后重试。");
+        return false;
+    }
+    if (ListIoSelftestActive()) g_listIoTestNotice.clear();
+    return true;
+}
+void StopDeferredListRestore(bool userCancelled = false);
+
+bool CopyDocumentListDetails(const std::wstring& text) {
+    if (!OpenClipboard(g_mainWindow)) return false;
+    struct ClipboardScope { ~ClipboardScope() { CloseClipboard(); } } clipboard;
+    const auto size = (text.size() + 1) * sizeof(wchar_t);
+    const auto freeMemory = [](void* value) { GlobalFree(static_cast<HGLOBAL>(value)); };
+    std::unique_ptr<void, decltype(freeMemory)> memory(GlobalAlloc(GMEM_MOVEABLE, size), freeMemory);
+    if (!memory) return false;
+    void* const address = GlobalLock(static_cast<HGLOBAL>(memory.get()));
+    if (!address) return false;
+    std::memcpy(address, text.c_str(), size);
+    GlobalUnlock(static_cast<HGLOBAL>(memory.get()));
+    if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, memory.get())) return false;
+    memory.release(); // 剪贴板接管 HGLOBAL
+    return true;
+}
+
+void ShowDocumentListFailures(const std::vector<core::OpenError>& failures) {
+    ui::DialogSpec spec;
+    spec.title = L"打开文档列表结果";
+    spec.message = std::to_wstring(failures.size()) + L" 个文件未能打开。";
+    constexpr std::size_t displayed = 2;
+    for (std::size_t i = 0; i < (std::min)(displayed, failures.size()); ++i) {
+        const auto label = failures[i].path.filename().native();
+        spec.message += L"\n" + (label.size() > 27 ? label.substr(0, 26) + L"…" : label);
+    }
+    if (failures.size() > displayed)
+        spec.message += L"\n另有 " + std::to_wstring(failures.size() - displayed) + L" 项失败。";
+    spec.buttons = {{L"复制全部详情", 1, false}, {L"确定", 0, true}};
+    if (ListIoSelftestActive()) {
+        ListIoNotice(spec.title, spec.message);
+        return;
+    }
+    if (g_dialogHost.showModal(g_mainWindow, spec) == 1) {
+        std::wstring details;
+        for (const auto& failure : failures)
+            details += failure.path.native() + L"\r\n" + failure.message + L"\r\n\r\n";
+        if (!CopyDocumentListDetails(details))
+            ListIoNotice(L"文档列表", L"无法访问剪贴板。");
+    }
+    FocusActiveEditor();
+}
+
+void DoSaveDocumentList() {
+    try {
+        if (!CanStartDocumentListWork()) return;
+        auto snapshot = g_docManager.snapshotDocumentList();
+        if (snapshot.paths.empty()) {
+            ListIoNotice(L"保存文档列表", L"当前没有带文件路径的文档，未生成列表。");
+            return;
+        }
+        auto picked = ShowDocumentListFileDialog(true);
+        FocusActiveEditor();
+        if (!picked) return;
+        g_listWriting = true;
+        StartDocumentListWork([target = std::move(*picked), snapshot = std::move(snapshot)](
+                                  std::stop_token stop) -> ListIoResult {
+            return ListWriteResult{
+                core::writeDocumentList(target, snapshot.paths, stop), snapshot.skippedNoPath};
+        });
+    } catch (const std::exception&) {
+        EndDocumentListWork();
+        ListIoNotice(L"保存文档列表失败", L"无法启动后台保存。");
+    }
+}
+
+void DoOpenDocumentList() {
+    try {
+        if (!CanStartDocumentListWork()) return;
+        auto picked = ShowDocumentListFileDialog(false);
+        FocusActiveEditor();
+        if (!picked) return;
+        StartDocumentListWork([source = std::move(*picked)](std::stop_token) -> ListIoResult {
+            return core::DocumentList::read(source);
+        });
+    } catch (const std::exception&) {
+        EndDocumentListWork();
+        ListIoNotice(L"打开文档列表失败", L"无法启动后台读取。");
+    }
+}
+
+void TickDocumentListIo() {
+    if (UiLocked() || !g_menuState.documentListOperation) return;
+    try {
+        if (g_listWorker) {
+            if (!g_listWorker->ready.load(std::memory_order_acquire)) return;
+            auto completed = std::exchange(g_listWorker, {});
+            if (!completed->value) throw std::runtime_error("document list job failed");
+            auto result = std::move(*completed->value);
+            if (const auto* written = std::get_if<ListWriteResult>(&result)) {
+                EndDocumentListWork();
+                if (!written->written) {
+                    ListIoNotice(L"保存文档列表失败", written->written.error().message);
+                } else if (written->skipped != 0) {
+                    ListIoNotice(L"已保存文档列表", L"已跳过 " + std::to_wstring(written->skipped) +
+                                 L" 个没有文件路径的文档。");
+                }
+                return;
+            }
+            if (auto* list = std::get_if<ListReadResult>(&result)) {
+                if (!*list) {
+                    EndDocumentListWork();
+                    ListIoNotice(L"打开文档列表失败", list->error().message);
+                    return;
+                }
+                const bool confirmed = !(*list)->paths().empty() && ConfirmDocumentList();
+                auto batch = g_docManager.prepareDocumentListMerge(**list, confirmed, true);
+                if (!batch || batch->empty()) {
+                    EndDocumentListWork();
+                    return;
+                }
+                StartDocumentListWork([batch = std::move(*batch),
+                                       known = g_docManager.documentListKnownPaths()](
+                                           std::stop_token stop) mutable -> ListIoResult {
+                    batch.readNext(std::move(known), stop);
+                    return std::move(batch);
+                });
+                return;
+            }
+            g_listPendingCommit.emplace(std::move(std::get<core::DocumentListMerge>(result)));
+        }
+        if (!g_listPendingCommit) return;
+        auto known = g_docManager.documentListKnownPaths();
+        if (g_listPendingCommit->needsIdentityRecheck(known)) {
+            StartDocumentListWork([batch = std::move(*g_listPendingCommit), known = std::move(known)](
+                                      std::stop_token stop) mutable -> ListIoResult {
+                batch.recheckIdentities(std::move(known), stop);
+                return std::move(batch);
+            });
+            g_listPendingCommit.reset();
+            return;
+        }
+        auto failures = g_docManager.appendDocumentListStep(
+            *g_listPendingCommit, known, &RegisterImportedWatch);
+        for (auto& failure : failures) g_listFailures.push_back(std::move(failure));
+        if (g_listPendingCommit->empty()) {
+            auto allFailures = std::move(g_listFailures);
+            EndDocumentListWork();
+            if (!allFailures.empty()) ShowDocumentListFailures(allFailures);
+        } else {
+            StartDocumentListWork([batch = std::move(*g_listPendingCommit),
+                                   known = g_docManager.documentListKnownPaths()](
+                                       std::stop_token stop) mutable -> ListIoResult {
+                batch.readNext(std::move(known), stop);
+                return std::move(batch);
+            });
+            g_listPendingCommit.reset();
+        }
+    } catch (const std::exception&) {
+        const bool writing = g_listWriting;
+        EndDocumentListWork();
+        if (writing) ListIoNotice(L"保存文档列表失败", L"后台操作失败。");
+        else ListIoNotice(L"打开文档列表失败", L"操作中断；已追加的标签保留。");
+    }
+}
+
 std::wstring SaveTargetLabel(const core::Document* doc) {
     if (!doc) return L"";
     return doc->url().empty() ? doc->displayName() : doc->url().wstring();
@@ -994,11 +1446,14 @@ void DoSaveAsDocument(core::Document* doc) {
     if (!doc) return;
     const auto picked = ShowSaveFileDialog(doc);
     if (!picked) return;  // 取消另存为（M4：关闭流程接续点）
+    core::Document* const shadowed = g_docManager.documentForPath(picked->lexically_normal());
     const core::SaveAsResult r = g_docManager.saveAs(doc, *picked);
     if (!r.written) {
         ShowErrorDialog(L"另存为失败", picked->wstring() + L"\n" + r.error->message);
         return;
     }
+    InvalidateImportedWatch(doc);
+    if (!r.error && shadowed != doc) InvalidateImportedWatch(shadowed);
     g_editors.markSaved(doc);
     if (r.error) {
         // 写盘成功但被遮蔽文档从磁盘重载失败（极少见；文档本身已保存成功）
@@ -1040,6 +1495,7 @@ void DoSave() {
     if (!doc) return;
     const auto r = g_docManager.save(doc);
     if (r) {
+        InvalidateImportedWatch(doc);
         g_editors.markSaved(doc);
         return;
     }
@@ -1079,6 +1535,8 @@ void DoReloadWithEncoding(core::TextEncoding encoding) {
     if (!r) {
         ShowErrorDialog(L"通过编码重新加载",
                         doc->url().wstring() + L"\n" + r.error().message);
+    } else {
+        InvalidateImportedWatch(doc);
     }
 }
 
@@ -1087,6 +1545,7 @@ void DoSaveWithEncoding(core::TextEncoding encoding) {
     if (!doc) return;
     const auto r = g_docManager.saveWithEncoding(doc, encoding);
     if (r) {
+        InvalidateImportedWatch(doc);
         g_editors.markSaved(doc);
         return;
     }
@@ -1150,6 +1609,164 @@ bool DiskContentMatchesBaseline(const std::filesystem::path& path, const core::D
     return false;
 }
 
+struct ImportWatchResult {
+    std::string uid;
+    std::uint64_t revision;
+    std::filesystem::path path;
+    std::optional<core::FileStatSample> sample;
+    std::optional<core::LoadedData> loaded;
+    bool bodyUnreadable = false;
+    std::string alternateHash;
+};
+std::shared_ptr<DetachedUiWork<ImportWatchResult>> g_importWatchWorker;
+std::string g_importWatchUid;
+std::uint64_t g_importWatchJobRevision = 0;
+constexpr std::size_t kMaxInFlightImportWatches = 3;
+std::vector<std::weak_ptr<DetachedUiWork<ImportWatchResult>>> g_importWatchInFlight;
+std::shared_ptr<void> g_watchTestGate;
+bool g_watchTestArm = false;
+bool g_watchTestFailBody = false;
+
+void DetachImportedWatch() {
+    if (g_importWatchWorker) g_importWatchWorker->stop.request_stop();
+    g_importWatchWorker.reset();
+    g_importWatchUid.clear();
+}
+
+std::filesystem::path ObservedIoPath(const std::filesystem::path& path) {
+    const auto normalized = core::normalizeDocumentListPath(path, true);
+    return normalized ? core::documentListIoPath(*normalized) : path;
+}
+
+void RefreshFileWatchBaseline(core::Document& doc) {
+    const auto imported = g_importedWatches.find(doc.uid());
+    if (imported == g_importedWatches.end()) {
+        g_fileWatch.refreshBaseline(doc);
+        return;
+    }
+    // 已由用户执行保存/改名等操作：使旧 worker 结果失效，下一次后台采样建立快照。
+    InvalidateImportedWatch(&doc);
+}
+
+void HandleImportedWatchFinding(core::Document& doc, ImportWatchResult& result) {
+    if (!result.sample) return; // 网络抖动/权限等查询失败不当作删除
+    const auto prior = g_fileWatch.currentSample(doc);
+    auto& warned = g_importedWatches.at(doc.uid()).warnedUnreadable;
+    if (result.sample->exists && result.bodyUnreadable) {
+        // 属性变化已有证据，但正文不可读。不要接受该版本或重载；相同版本
+        // 只提醒一次，后续继续尝试读取，以便锁释放后仍能和旧基线比较。
+        if (prior && *prior != *result.sample && warned != result.sample) {
+            warned = result.sample;
+            ListIoNotice(L"文件的磁盘状态已变化，但无法读取",
+                doc.modified() ? L"未保存的修改仍保留；没有重新加载。请检查文件或另存副本。"
+                               : L"没有重新加载。请检查文件，应用会继续检测。");
+        }
+        return;
+    }
+    warned.reset();
+    // 无快照时必须实际读到正文，不能用未读取版本重置基线。
+    if (result.sample->exists && !prior && !result.loaded)
+        return;
+    const bool matches = result.loaded && (doc.baselineMatches(result.loaded->content)
+        || (!result.alternateHash.empty() && result.alternateHash == doc.baselineHash()));
+    const auto verdict = g_fileWatch.observeSample(doc, *result.sample, matches, true);
+    if (!verdict || *verdict == core::Verdict::Restored)
+        return;
+    if (*verdict == core::Verdict::Deleted) {
+        ListIoNotice(L"文件已被删除或移动", doc.displayName() +
+                     L"\n文档将保持打开，保存时会重新创建该文件。");
+        return;
+    }
+    if (doc.modified()) {
+        // 自测不弹真实窗口；与 Esc 一致保留当前内容，同时标记观测版本。
+        if (ListIoSelftestActive()) {
+            g_fileWatch.acknowledge(doc);
+            ListIoNotice(L"文件已被外部修改", doc.displayName());
+            return;
+        }
+        ui::DialogSpec spec;
+        spec.title = L"文件已被外部修改";
+        spec.message = doc.displayName() + L" 已在磁盘上被其他程序修改。\n"
+                       L"重新加载将丢弃未保存的修改。";
+        spec.buttons = {{L"重新加载", 1, true}, {L"保留修改", 2, false}, {L"另存为…", 3, false}};
+        spec.escId = 2;
+        const int choice = g_dialogHost.showModal(g_mainWindow, spec);
+        if (choice != 1) {
+            g_fileWatch.acknowledge(doc);
+            if (choice == 3) DoSaveAsDocument(&doc);
+            return;
+        }
+    }
+    // 重载消费与判定同一个后台样本；不因自动重载/选择重载再于 UI 打开磁盘。
+    if (!result.loaded) {
+        ListIoNotice(L"无法重新加载外部改动",
+                     L"文件无法读取。可检查文件后手动重新加载。");
+        return;
+    }
+    auto& loaded = *result.loaded;
+    doc.applyLoadedState(doc.url(), std::move(loaded.content), loaded.lineEnding,
+                         loaded.encoding, loaded.hasBom);
+    const auto size = static_cast<int>(doc.content().size());
+    if (doc.cursorPosition() > size) doc.setCursorPosition(size);
+    RefreshFileWatchBaseline(doc);
+    (void)g_fileWatch.observeSample(doc, *result.sample, true);
+}
+
+void PollImportedDocument(core::Document& doc, const ImportedWatchState& state) {
+    try {
+        if (g_importWatchWorker && (g_importWatchUid != doc.uid()
+                                    || g_importWatchJobRevision != state.revision))
+            DetachImportedWatch();
+        if (g_importWatchWorker) {
+            if (!g_importWatchWorker->ready.load(std::memory_order_acquire)) return;
+            auto complete = std::exchange(g_importWatchWorker, {});
+            if (complete->value) HandleImportedWatchFinding(doc, *complete->value);
+            return;
+        }
+        std::erase_if(g_importWatchInFlight, [](const auto& job) { return job.expired(); });
+        if (g_importWatchInFlight.size() >= kMaxInFlightImportWatches)
+            return; // 老请求可脱离，只有达到全局上界才等任一系统调用返回。
+        const auto prior = g_fileWatch.currentSample(doc);
+        auto gate = g_watchTestArm ? g_watchTestGate : nullptr;
+        g_watchTestArm = false;
+        const bool failBody = g_watchTestFailBody;
+        g_importWatchUid = doc.uid();
+        g_importWatchJobRevision = state.revision;
+        g_importWatchInFlight.reserve(kMaxInFlightImportWatches);
+        g_importWatchWorker = StartDetachedUiWork(
+            [uid = doc.uid(), path = doc.url(), revision = state.revision, prior, encoding = doc.encoding(),
+             gate = std::move(gate), failBody](std::stop_token stop) {
+                if (gate) WaitForSingleObject(gate.get(), 10000);  // 仅 headless 注入：模拟不可打断 I/O
+                ImportWatchResult result{uid, revision, path};
+                if (stop.stop_requested()) return result;
+                auto read = core::LocalStorage::readObserved(ObservedIoPath(path), std::nullopt,
+                    [&](const core::LocalFileObservation& obs) {
+                        const bool needsBody = !prior || !obs.stat || *prior != *obs.stat;
+                        if (needsBody && failBody && obs.stat) {
+                            result.bodyUnreadable = true;  // 仅现有 headless 接缝，先真实采样
+                            return false;
+                        }
+                        return needsBody;
+                    }, stop, false, encoding);
+                if (read) {
+                    result.sample = read->observation.stat;
+                    result.bodyUnreadable = result.bodyUnreadable || read->bodyError.has_value();
+                    if (read->data) {
+                        result.alternateHash = std::move(read->alternateHash);
+                        result.loaded = std::move(read->data);
+                    }
+                } else if (read.error().kind == core::StorageErrorKind::NotFound
+                           || read.error().kind == core::StorageErrorKind::IsDirectory) {
+                    result.sample = core::FileStatSample{false, 0, 0};
+                }
+                return result;
+            });
+        g_importWatchInFlight.emplace_back(g_importWatchWorker);
+    } catch (const std::exception&) {
+        OutputDebugStringW(L"[qcnote] imported-file watch sample failed.\n");
+    }
+}
+
 /// 一轮检测编排（timer 7 tick / 切换标签 / 窗口激活共用入口）：只传活动文档
 ///（TC-106/108：非活动文档不做后台监测），按判定走管线——
 ///   Restored：静默（检测器已自清删除态，无需 UI 动作）；
@@ -1161,7 +1778,12 @@ bool DiskContentMatchesBaseline(const std::filesystem::path& path, const core::D
 /// 守卫跳过（天然防重入，需求「模态期间跳过本轮检测」）
 void PollActiveDocumentNow() {
     core::Document* doc = g_docManager.activeDocument();
-    if (!doc || doc->url().empty()) return;
+    if (!doc || doc->url().empty()) { DetachImportedWatch(); return; }
+    if (const auto imported = g_importedWatches.find(doc->uid()); imported != g_importedWatches.end()) {
+        PollImportedDocument(*doc, imported->second);
+        return;
+    }
+    DetachImportedWatch();
     for (const core::Finding& f : g_fileWatch.poll({doc})) {
         switch (f.verdict) {
         case core::Verdict::Restored:
@@ -1411,6 +2033,16 @@ void RouteCommand(ui::Command cmd) {
         break;
     case ui::Command::OpenDialog:
         DoOpenPaths(ShowOpenFileDialog());
+        break;
+    case ui::Command::OpenDocumentList:
+        DoOpenDocumentList();
+        break;
+    case ui::Command::SaveDocumentList:
+        DoSaveDocumentList();
+        break;
+    case ui::Command::CancelDocumentList:
+        if (g_menuState.documentListOperation) EndDocumentListWork(true);
+        else if (g_menuState.documentListRestore) StopDeferredListRestore(true);
         break;
     case ui::Command::Save:
         DoSave();
@@ -2443,8 +3075,8 @@ void RunDocSelftestStage() {
         const auto docs = g_docManager.documents();
         g_stDocNew =
             docs.size() == 3 && g_docManager.activeDocument() == docs[2] &&
-            docs[0]->displayName() == L"未命名-1" && docs[1]->displayName() == L"未命名-2" &&
-            docs[2]->displayName() == L"未命名-3" && g_tabs.count() == 3 &&
+            docs[0]->displayName() == L"new-1" && docs[1]->displayName() == L"new-2" &&
+            docs[2]->displayName() == L"new-3" && g_tabs.count() == 3 &&
             g_tabs.activeIndex() == 2 &&
             GetFocus() == g_editors.windowForTest(docs[2]);
         PostMessageW(g_mainWindow, kMsgDocSelftestStage, 0, 0);
@@ -3394,8 +4026,8 @@ void RunFileWatchSelftestStage() {
 //（溢出滚动+滚入可视区）/ TC-008（空面板+欢迎页联动）。会话持久化往返
 //（TC-005 UI 侧闭环）由 verify-doclist-selftest.ps1 的双 launch e2e 阶段覆盖
 //（非 selftest 模式，走真实会话）。
-// 驱动方式：与 tabs/doc selftest 同款「组件 onLButtonDown/onMouseMove 直驱 +
-// RouteCommand 真实命令路径」合成消息口径（DEC-003：headless 无真实输入流）。
+// 回归覆盖：headless 下给真实主窗及 Scintilla 子窗发送鼠标消息，验证提示待发、
+// 取消及旧节拍不会复活；不验证提示窗口实际显示（该分支由独立桌面测试覆盖）。
 // ---------------------------------------------------------------------------
 
 // 断言采样集合
@@ -3404,12 +4036,72 @@ bool g_stDlClickActivate = false, g_stDlDragWidth = false, g_stDlDragEsc = false
 bool g_stDlDragClamp = false, g_stDlOverflowScroll = false, g_stDlEmptyPanel = false;
 bool g_stDlWelcomeSync = false, g_stDlThemeFlip = false;
 bool g_stDlPaintPixels = false;  // 真实 WM_PAINT 终态像素（面板绘制隔离接线守卫）
+bool g_stDlTipClientCancel = false, g_stDlTipClientNoRevival = false;
+bool g_stDlTipNcCancel = false, g_stDlTipNcNoRevival = false;
 // 采样助手定义在 CaptureClientPixel 之后（对齐 SampleThemePixels 位置）；阶段机
 // 在其之前，故前向声明
 bool SampleDocListPanelPixels();
 int g_stDocListWidthCb = -1;      // 最近一次 onWidthChanged 参数（生产接线采样）
 int g_stDocListWidthCbCount = 0;  // onWidthChanged 触发计数（生产接线采样）
 std::wstring g_docListDetail;     // 各阶段采样明细（失败定位；写 <结果文件>.detail.txt）
+
+bool DocListSelftestTooltipCleared() {
+    return g_docList.hoverIndexForTest() == -1 && !g_docList.tooltipPendingForTest() &&
+           !g_docList.tooltipVisibleForTest();
+}
+
+bool ProbeDocListSelftestTooltipCancel(UINT editorMessage) {
+    const HWND sci = g_editors.activeWindow();
+    const auto geo = g_docList.geometryForTest();
+    RECT row{}, editorRect{};
+    if (!g_headless || IsWindowVisible(g_mainWindow) || !sci ||
+        GetParent(sci) != g_mainWindow || !GetWindowRect(sci, &editorRect) ||
+        geo.items.empty() || !IntersectRect(&row, &geo.items.front(), &geo.listArea)) {
+        g_docListDetail += L"[tooltip] hidden main window, editor or visible row unavailable\n";
+        return false;
+    }
+    const bool nc = editorMessage == WM_NCMOUSEMOVE;
+    SendMessageW(g_mainWindow, WM_MOUSEMOVE, 0,
+                 MAKELPARAM((row.left + row.right) / 2, (row.top + row.bottom) / 2));
+    const bool pending = g_docList.hoverIndexForTest() == 0 &&
+                         g_docList.tooltipPendingForTest() && !g_docList.tooltipVisibleForTest();
+    // 不给主窗送 WM_MOUSELEAVE：只让真实 Scintilla 子窗收到指定的 move。
+    SendMessageW(sci, editorMessage, nc ? HTVSCROLL : 0,
+                 nc ? MAKELPARAM(editorRect.right - 1, (editorRect.top + editorRect.bottom) / 2)
+                    : MAKELPARAM(8, 8));
+    const bool cleared = DocListSelftestTooltipCleared();
+    g_docListDetail += (nc ? L"[tooltip NC]" : L"[tooltip client]");
+    g_docListDetail += L" pending=" + std::to_wstring(pending) +
+                       L" cancelled=" + std::to_wstring(cleared) + L"\n";
+    return pending && cleared;
+}
+
+bool ProbeDocListSelftestTooltipNoRevival(const wchar_t* route) {
+    const bool remainedCleared = DocListSelftestTooltipCleared();
+    // 即使已停表，旧 id 8 的 WM_TIMER 仍可能在队列里；经过正常主窗路由验证。
+    SendMessageW(g_mainWindow, WM_TIMER, ui::kDocListTooltipTimerId, 0);
+    const bool staleIgnored = DocListSelftestTooltipCleared();
+    g_docListDetail += std::wstring(L"[tooltip ") + route + L"] afterDelayCleared=" +
+                       std::to_wstring(remainedCleared) + L" afterStaleTimerCleared=" +
+                       std::to_wstring(staleIgnored) + L"\n";
+    return remainedCleared && staleIgnored;
+}
+
+void CALLBACK AdvanceDocListSelftestAfterHoverDelay(HWND hwnd, UINT, UINT_PTR id, DWORD) {
+    KillTimer(hwnd, id);
+    PostMessageW(hwnd, kMsgDocListSelftestStage, 0, 0);
+}
+
+bool ScheduleDocListSelftestAfterHoverDelay() {
+    // 自测专用 callback timer，不占生产的 1–9 号，也不阻塞正在泵消息的 UI 线程。
+    constexpr UINT_PTR kProbeTimerId = 0xD1157;
+    if (SetTimer(g_mainWindow, kProbeTimerId, ui::doclist_metrics::TooltipDelayMs + 50,
+                 AdvanceDocListSelftestAfterHoverDelay)) {
+        return true;
+    }
+    g_docListDetail += L"[tooltip] probe timer could not be started\n";
+    return false;
+}
 
 // 辅助：编辑器实例在主窗口客户区中的左界（布局收缩断言采样）
 int EditorClientLeft(HWND sci, HWND main) {
@@ -3427,7 +4119,11 @@ void WriteDocListSelftestResult() {
     if (g_selftestDocListOut.empty()) {
         out = std::filesystem::current_path(ec) / "qcnote-doclist-selftest.txt";
     }
-    const std::pair<const char*, bool*> named[] = {
+    const struct {
+        const char* name;
+        const bool* passed;
+        bool headlessOnly = false;
+    } named[] = {
         {"TC-001 default hidden on fresh start (no panel, menu unchecked)",
          &g_stDlDefaultHidden},
         {"TC-001 toggle via command shows panel, editor area shrinks right of panel",
@@ -3453,10 +4149,22 @@ void WriteDocListSelftestResult() {
         {"flicker-fix: real WM_PAINT end-state pixels (active row / panel bg / "
          "right separator) after panel paint isolation",
          &g_stDlPaintPixels},
+        {"tooltip: main hover pending, Scintilla WM_MOUSEMOVE cancels",
+         &g_stDlTipClientCancel, true},
+        {"tooltip: client cancellation survives full delay and stale WM_TIMER",
+         &g_stDlTipClientNoRevival, true},
+        {"tooltip: main hover pending, Scintilla WM_NCMOUSEMOVE cancels",
+         &g_stDlTipNcCancel, true},
+        {"tooltip: NC cancellation survives full delay and stale WM_TIMER",
+         &g_stDlTipNcNoRevival, true},
     };
     bool all = true;
     std::ofstream f(out, std::ios::trunc);
-    for (const auto& [name, flag] : named) {
+    for (const auto& [name, flag, headlessOnly] : named) {
+        if (headlessOnly && !g_headless) {
+            f << "scenario=" << name << ": SKIP (requires --headless)\n";
+            continue;
+        }
         f << "scenario=" << name << ": " << (*flag ? "PASS" : "FAIL") << "\n";
         all = all && *flag;
     }
@@ -3470,7 +4178,7 @@ void WriteDocListSelftestResult() {
 
 // 阶段机（kMsgDocListSelftestStage 逐段推进；每段末 PostMessage 下一段）
 void RunDocListSelftestStage() {
-    if (!g_mainWindow) return;
+    if (!g_mainWindow || !g_selftestDocList || g_docListStage >= 9) return;
     std::error_code ec;
     const UINT dpi = ui::WindowDpi(g_mainWindow);
 
@@ -3688,6 +4396,25 @@ void RunDocListSelftestStage() {
                           (g_docList.count() == 1) == countBefore;
         g_docListDetail += L"[stage6] themeFlip=" + std::wstring(g_stDlThemeFlip ? L"1" : L"0") +
                            L"\n";
+        if (g_headless) {
+            // 上面的像素用例需要离屏绘制；提示接线回归则连 HWND 都隐藏，
+            // 防止 tooltip 控件自行调整位置后出现在输入桌面。
+            SetWindowPos(g_mainWindow, nullptr, 0, 0, 0, 0,
+                         SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE);
+            g_stDlTipClientCancel = ProbeDocListSelftestTooltipCancel(WM_MOUSEMOVE);
+            if (ScheduleDocListSelftestAfterHoverDelay()) return;
+        }
+    } else if (g_docListStage == 7 && g_headless) {
+        g_docListStage = 8;
+        g_stDlTipClientNoRevival = ProbeDocListSelftestTooltipNoRevival(L"client") &&
+                                  g_stDlTipClientCancel;
+        g_stDlTipNcCancel = ProbeDocListSelftestTooltipCancel(WM_NCMOUSEMOVE);
+        if (ScheduleDocListSelftestAfterHoverDelay()) return;
+    } else if (g_docListStage == 8 && g_headless) {
+        g_stDlTipNcNoRevival = ProbeDocListSelftestTooltipNoRevival(L"NC") && g_stDlTipNcCancel;
+    }
+    if (g_docListStage >= 7) {
+        g_docListStage = 9;
         // —— 收尾：写结果 + 退出 ——
         WriteDocListSelftestResult();
         PostMessageW(g_mainWindow, WM_CLOSE, 0, 0);
@@ -5001,7 +5728,7 @@ core::Document* ApplyDraftRestorePlan(const core::DraftRestorePlan& plan) {
     // 重装时按文档光标落位（与 ApplyToUrlDoc 分支同一次序，单次同步）
     doc->setCursorPosition(std::min(plan.entry.cursor,
                                     static_cast<int>(plan.entry.content.size())));
-    doc->setContent(plan.entry.content);  // 内容即缓存 → 置脏（● 标记随事件亮起）
+    doc->setRestoredUntitledContent(plan.entry.content); // 空恢复副本也要在启动收口续写
     return doc;
 }
 
@@ -5037,6 +5764,193 @@ int ShowDraftConflictDialog(const std::vector<core::DraftConflict>& conflicts) {
     spec.buttons.push_back({L"丢弃", 2, false});
     spec.escId = 0;  // Esc = 稍后处理：不动作（旧版同款，下次启动再次提示）
     return g_dialogHost.showModal(g_mainWindow, spec);
+}
+
+struct DeferredListResult {
+    std::expected<core::LocalObservedRead, core::StorageError> loaded;
+    std::optional<core::DraftEntry> draft;
+    std::string diskHash; // 只有需要草稿比较时计算
+    std::string draftHash; // 交接只清理已成功再落盘的原正文
+    bool draftMatchesDisk = false; // 后台对正规化正文逐字节比较，非基线哈希判断
+};
+std::shared_ptr<DetachedUiWork<DeferredListResult>> g_deferredListWorker;
+
+void StopDeferredListRestore(bool userCancelled) {
+    if (g_deferredListWorker) g_deferredListWorker->stop.request_stop();
+    g_deferredListWorker.reset();
+    if (g_restoreTestGate) SetEvent(g_restoreTestGate.get());
+    g_restoreTestGate.reset();
+    g_menuState.documentListRestore = false;
+    if (g_mainWindow) KillTimer(g_mainWindow, kTimerListSessionRestore);
+    if (userCancelled) {
+        TriggerSessionSave();
+        ListIoNotice(L"已暂停文档列表恢复", L"未处理的引用已保留，下次启动时可继续恢复。");
+    }
+}
+
+void StartDeferredListRestore(HWND hwnd) {
+    if (g_deferredListRestores.empty()) return;
+    if (ListIoSelftestActive() && g_listIoTestHoldRestore) {
+        if (const HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr))
+            g_restoreTestGate = std::shared_ptr<void>(handle, [](void* h) { CloseHandle(h); });
+    }
+    if (SetTimer(hwnd, kTimerListSessionRestore, 30, nullptr))
+        g_menuState.documentListRestore = true;
+}
+
+int ChooseDeferredDraftConflict(const std::filesystem::path& url, const core::Document* doc) {
+    ui::DialogSpec spec;
+    spec.title = L"检测到未恢复的草稿";
+    spec.message = url.filename().native();
+    spec.message += doc && doc->modified()
+        ? L" 当前已有未保存的修改。\n恢复为独立文档，不会覆盖当前标签或磁盘文件。"
+        : L" 的磁盘内容或当前基线与草稿不匹配。\n恢复为独立文档，不会覆盖磁盘文件。";
+    spec.buttons = {{L"恢复为副本", 1, true}, {L"丢弃草稿", 2, false}, {L"稍后", 0, false}};
+    spec.escId = 0;
+    if (ListIoSelftestActive()) {
+        ++g_listIoDraftConflicts;
+        ListIoNotice(spec.title, spec.message);
+        return g_listIoTestDraftChoice;
+    }
+    return g_dialogHost.showModal(g_mainWindow, spec);
+}
+
+void ApplyDeferredListDraft(const core::SessionDocumentEntry& entry,
+                            const std::filesystem::path& draftFile, DeferredListResult& result,
+                            core::Document*& doc, bool matchesDocumentBaseline) {
+    if (!result.draft || !SameSessionPath(result.draft->url, entry.url)) {
+        g_postponedListRestores.push_back(entry); // 无法读取或核对，不碰原缓存
+        return;
+    }
+    auto& draft = *result.draft;
+    if (result.draftMatchesDisk) {
+        // 同 URL 已有完整正文；旧草稿即使记录了不同基线，也没有未保存差异。
+        // 只清理当前这份缓存，不修改已打开标签（可能另有未保存内容）。
+        std::error_code ec;
+        std::filesystem::remove(draftFile, ec);
+        if (ec) g_postponedListRestores.push_back(entry);
+        return;
+    }
+    core::Document* target = doc;
+    const bool safeApply = doc && !doc->modified() && matchesDocumentBaseline
+        && !result.diskHash.empty() && result.diskHash == draft.baselineHash;
+    if (!safeApply) {
+        const int choice = ChooseDeferredDraftConflict(entry.url, doc);
+        if (choice == 2) {
+            std::error_code ec;
+            std::filesystem::remove(draftFile, ec);
+            if (ec) g_postponedListRestores.push_back(entry);
+            return;
+        }
+        if (choice != 1) {
+            // 即使当前 URL 已打开，也要保留独立引用：用户仍可能关闭或另存当前标签。
+            g_postponedListRestores.push_back(entry);
+            return;
+        }
+        target = g_docManager.restoreUntitledDraft(entry.url.filename().native(), -1);
+        core::SessionManager::applySessionLanguage(target, entry);
+        if (!doc) doc = target;
+    }
+    auto retired = g_drafts->trackRestoredDraft(*target, draftFile, std::move(result.draftHash));
+    g_deferredDraftHandoffs.push_back({entry, std::move(retired)});
+    target->setCursorPosition((std::min)(draft.cursor, static_cast<int>(draft.content.size())));
+    if (target->url().empty() && draft.content.empty()) {
+        target->setRestoredUntitledContent(std::move(draft.content));
+        // 新建空副本没有正文变化事件，但确有待保存的恢复内容。
+        g_drafts->onContentChanged(target, NowMs());
+    } else {
+        target->setContent(std::move(draft.content));
+    }
+}
+
+void TickDeferredListRestore() {
+    if (!g_menuState.documentListRestore || UiLocked() || g_deferredListRestores.empty()) return;
+    try {
+        auto& pending = g_deferredListRestores.front(); // UI 独有；后台只拿拷贝
+        core::Document* doc = g_docManager.documentForPath(pending.entry.url);
+        // 先接管现有标签的监测，随后恢复光标等元数据不会走普通同步 stat。
+        if (doc && !doc->fromDocumentList()) {
+            RegisterImportedWatch(*doc, std::nullopt);
+            doc->markFromDocumentList();
+        }
+        const auto draftFile = pending.draftFiles.empty() ? std::filesystem::path{}
+                                                        : pending.draftFiles.front();
+        if (!g_deferredListWorker && (!doc || !draftFile.empty())) {
+            g_deferredListWorker = StartDetachedUiWork(
+                [url = pending.entry.url, encoding = pending.entry.encoding,
+                 draftFile, gate = g_restoreTestGate](std::stop_token stop) {
+                    if (gate) WaitForSingleObject(gate.get(), 10000);
+                    DeferredListResult out{
+                        core::LocalStorage::readObserved(ObservedIoPath(url), encoding, {}, stop, false)};
+                    if (!stop.stop_requested() && !draftFile.empty()) {
+                        out.draft = core::DraftCacheManager::readEntry(draftFile);
+                        if (out.draft) {
+                            if (out.loaded && out.loaded->data && !out.loaded->bodyError) {
+                                const auto& disk = out.loaded->data->content;
+                                out.draftMatchesDisk = disk == out.draft->content;
+                                if (!out.draftMatchesDisk)
+                                    out.diskHash = core::sha256Hex(disk);
+                            }
+                            if (!out.draftMatchesDisk)
+                                out.draftHash = core::sha256Hex(out.draft->content);
+                        }
+                    }
+                    return out;
+                });
+            return;
+        }
+        if (g_deferredListWorker) {
+            if (!g_deferredListWorker->ready.load(std::memory_order_acquire)) return;
+            auto finished = std::exchange(g_deferredListWorker, {});
+            if (!finished->value) throw std::runtime_error("session restore worker failed");
+            auto& result = *finished->value;
+            bool matchesDocumentBaseline = doc && result.loaded && result.loaded->data
+                && doc->baselineMatches(result.loaded->data->content);
+            if (!doc && result.loaded && result.loaded->data) {
+                doc = g_docManager.insertListDocument(
+                    pending.entry.url, std::move(*result.loaded->data),
+                    DeferredListPosition(pending.entry.position), false,
+                    [&](core::Document& staged) {
+                        staged.setCursorPosition((std::min)(pending.entry.cursor,
+                            static_cast<int>(staged.content().size())));
+                        core::SessionManager::applySessionLanguage(&staged, pending.entry);
+                        RegisterImportedWatch(staged, result.loaded->observation.stat);
+                        g_startupTabPositions.emplace(staged.uid(), pending.entry.position);
+                    });
+                matchesDocumentBaseline = true; // 同一个后台读取结果已作为新标签基线
+            }
+            if (!draftFile.empty()) {
+                ApplyDeferredListDraft(pending.entry, draftFile, result, doc, matchesDocumentBaseline);
+                pending.draftFiles.pop_front();
+            }
+        }
+        if (doc && !doc->url().empty())
+            g_startupTabPositions.try_emplace(doc->uid(), pending.entry.position);
+        if (doc) {
+            const bool followSession = g_activeChangeRevision == g_deferredActiveRevision;
+            const bool wanted = !doc->url().empty() && g_deferredSessionActive
+                && SameSessionPath(doc->url(), *g_deferredSessionActive);
+            const bool fallback = !g_deferredActiveSatisfied && !doc->url().empty()
+                && pending.entry.position > g_deferredActivePosition;
+            if (!g_docManager.activeDocument() || (followSession && (wanted || fallback))) {
+                g_docManager.setActiveDocument(doc);
+                if (followSession) g_deferredActiveRevision = g_activeChangeRevision;
+            }
+            if (wanted) g_deferredActiveSatisfied = true;
+            if (fallback) g_deferredActivePosition = pending.entry.position;
+        }
+        if (pending.draftFiles.empty())
+            g_deferredListRestores.pop_front(); // “稍后”从工作队列消费，仍持久化原引用
+        if (g_deferredListRestores.empty()) {
+            StopDeferredListRestore();
+            if (g_postponedListRestores.empty() && g_deferredDraftHandoffs.empty())
+                g_startupTabPositions.clear();
+        }
+        TriggerSessionSave();
+    } catch (const std::exception&) {
+        StopDeferredListRestore(); // 保留尚未处理的引用；不要在本轮重复提交
+        ListIoNotice(L"文档列表恢复中断", L"未处理的引用已保留。");
+    }
 }
 
 /// 枚举全部显示器工作区（validateGeometry 的 screens 注入）
@@ -5140,9 +6054,14 @@ void RestoreAtStartup(HWND hwnd) {
     }
 
     // —— 1) 文档按序打开 + 光标恢复 + 手动语言恢复 ——
+    for (const auto& entry : session.documents) {
+        if (entry.fromDocumentList && !entry.url.empty())
+            g_deferredListRestores.push_back({entry, {}});
+    }
+    const bool hasDeferred = !g_deferredListRestores.empty();
     core::Document* lastSuccess = nullptr;
     for (const auto& entry : session.documents) {
-        if (entry.url.empty()) continue;  // 未命名占位（由草稿恢复按位重建）
+        if (entry.url.empty() || entry.fromDocumentList) continue;
         auto opened = g_docManager.openPath(entry.url, entry.encoding);
         if (!opened) continue;  // 打开失败静默跳过（C1：零弹错）
         core::Document* doc = *opened;
@@ -5154,6 +6073,7 @@ void RestoreAtStartup(HWND hwnd) {
         // reloadFromDocument 之前：重装文本后的统一重着色直接按最终语言执行
         core::SessionManager::applySessionLanguage(doc, entry);
         g_editors.reloadFromDocument(doc);
+        if (hasDeferred) g_startupTabPositions.emplace(doc->uid(), entry.position);
         lastSuccess = doc;
     }
     // active 命中激活 / 未命中（含 activeUid 场景兜底）激活最后成功文档；
@@ -5161,6 +6081,15 @@ void RestoreAtStartup(HWND hwnd) {
     core::Document* activeTarget = nullptr;
     if (session.activeUrl) {
         activeTarget = g_docManager.documentForPath(*session.activeUrl);
+    }
+    if (hasDeferred) {
+        g_deferredActiveSatisfied = activeTarget != nullptr;
+        if (session.activeUrl &&
+            std::any_of(g_deferredListRestores.begin(), g_deferredListRestores.end(),
+                [&](const auto& pending) { return SameSessionPath(pending.entry.url, *session.activeUrl); })) {
+            g_deferredSessionActive = *session.activeUrl;
+        }
+        if (lastSuccess) g_deferredActivePosition = g_startupTabPositions.at(lastSuccess->uid());
     }
     if (!activeTarget) activeTarget = lastSuccess;
     if (activeTarget) g_docManager.setActiveDocument(activeTarget);
@@ -5197,14 +6126,40 @@ void RestoreAtStartup(HWND hwnd) {
     }
 
     // —— 5) 草稿恢复（纯计划 → 执行）——
-    core::RestoreOutcome outcome =
-        core::DraftCacheManager::restore(g_paths.draftsDir, session, &DiskHashOf);
+    const auto deferredFor = [&](const std::filesystem::path& url) {
+        return std::find_if(g_deferredListRestores.begin(), g_deferredListRestores.end(),
+            [&](const auto& pending) { return SameSessionPath(pending.entry.url, url); });
+    };
+    core::SessionData draftSession = session;
+    if (hasDeferred) {
+        for (auto& entry : draftSession.documents) {
+            if (entry.fromDocumentList) continue;
+            entry.position -= static_cast<int>(std::count_if(
+                g_deferredListRestores.begin(), g_deferredListRestores.end(),
+                [&](const auto& pending) { return pending.entry.position < entry.position; }));
+        }
+    }
+    std::function<bool(const std::filesystem::path&)> deferDraft;
+    if (hasDeferred)
+        deferDraft = [&](const auto& url) { return deferredFor(url) != g_deferredListRestores.end(); };
+    core::RestoreOutcome outcome = core::DraftCacheManager::restore(
+        g_paths.draftsDir, draftSession, &DiskHashOf, deferDraft);
+    for (auto& [url, draftFile] : outcome.deferredFiles) {
+        const auto found = deferredFor(url);
+        if (found != g_deferredListRestores.end()) found->draftFiles.push_back(std::move(draftFile));
+    }
     std::vector<core::Document*> applied;  // 与 restored 计划一一对应（失败为空）
     for (const auto& plan : outcome.restored) {
         core::Document* doc = ApplyDraftRestorePlan(plan);
         applied.push_back(doc);
         // 未命名条目的手动语言随草稿计划按旧 uid 匹配会话条目恢复（T3 接线）
         ApplyDraftPlanLanguage(plan, doc, session);
+        if (hasDeferred && doc && !plan.entry.uid.empty()) {
+            const auto it = std::find_if(session.documents.begin(), session.documents.end(),
+                [&](const auto& entry) { return entry.uid == plan.entry.uid; });
+            if (it != session.documents.end())
+                g_startupTabPositions.emplace(doc->uid(), it->position);
+        }
     }
     if (!outcome.conflicts.empty()) {
         const int choice = ShowDraftConflictDialog(outcome.conflicts);
@@ -5231,11 +6186,16 @@ void RestoreAtStartup(HWND hwnd) {
         const auto idx = static_cast<size_t>(outcome.activatedRestoredIndex);
         if (idx < applied.size() && applied[idx]) {
             g_docManager.setActiveDocument(applied[idx]);
+            if (hasDeferred && session.activeUid
+                && outcome.restored[idx].entry.uid == *session.activeUid) {
+                g_deferredActiveSatisfied = true;
+            }
         }
     }
 
     // —— 6) 收尾：解除屏蔽 → 种子续写 → 统一 persistNow ——
     g_restoring = false;
+    g_deferredActiveRevision = g_activeChangeRevision;
     for (core::Document* doc : applied) {
         if (doc && doc->modified()) {
             g_drafts->onContentChanged(doc, NowMs());  // 按新 uid 续写（预期行为）
@@ -5309,6 +6269,7 @@ void WriteSelftestDump() {
                 "\", \"url\": \"" + JsonEscape(core::wideToUtf8(doc->url().wstring())) +
                 "\", \"uid\": \"" + JsonEscape(doc->uid()) +
                 "\", \"cursor\": " + std::to_string(doc->cursorPosition()) +
+                ", \"fromDocumentList\": " + (doc->fromDocumentList() ? "true" : "false") +
                 ", \"modified\": " + (doc->modified() ? "true" : "false") +
                 ", \"editor\": " + editorHwnd +
                 ", \"language\": \"" + JsonEscape(language) +
@@ -5318,6 +6279,29 @@ void WriteSelftestDump() {
         json += "\n";
     }
     json += "  ],\n  \"activeIndex\": " + std::to_string(activeIndex) + ",\n";
+    if (ListIoSelftestActive()) {
+        const bool importedSample = active && g_importedWatches.contains(active->uid())
+                                 && g_fileWatch.currentSample(*active).has_value();
+        json += "  \"listIo\": {\"pending\": " +
+                std::string(g_menuState.documentListOperation ? "true" : "false") +
+                ", \"restoreRunning\": " + (g_menuState.documentListRestore ? "true" : "false") +
+                ", \"restoreReferences\": " + std::to_string(
+                    g_deferredListRestores.size() + g_postponedListRestores.size()) +
+                ", \"restorePostponed\": " + std::to_string(g_postponedListRestores.size()) +
+                ", \"restoreDraftConflicts\": " + std::to_string(g_listIoDraftConflicts) +
+                ", \"restoreDraftHandoffs\": " + std::to_string(std::count_if(
+                    g_deferredDraftHandoffs.begin(), g_deferredDraftHandoffs.end(),
+                    [](const auto& handoff) { return !*handoff.retired; })) +
+                ", \"restoreInFlight\": " + (g_deferredListWorker ? "true" : "false") +
+                ", \"watchInFlight\": " + std::to_string(std::count_if(
+                    g_importWatchInFlight.begin(), g_importWatchInFlight.end(),
+                    [](const auto& job) { return !job.expired(); })) +
+                ", \"watchUid\": \"" + JsonEscape(g_importWatchUid) + "\"" +
+                ", \"watchGateArmed\": " + (g_watchTestArm ? "true" : "false") +
+                ", \"confirmedPrompts\": " + std::to_string(g_listIoTestConfirmationCount) +
+                ", \"activeWatchInitialized\": " + (importedSample ? "true" : "false") +
+                ", \"notice\": \"" + JsonEscape(core::wideToUtf8(g_listIoTestNotice)) + "\"},\n";
+    }
     json += "  \"darkTheme\": " + std::string(ui::IsDarkTheme() ? "true" : "false") +
             ",\n";
     // 文档列表面板采样（文档列表面板 e2e：TC-005 持久化往返断言 + 分隔条合成
@@ -5510,6 +6494,21 @@ void SuppressDwmBorderLine(HWND hwnd) {
 // 窗口过程
 // ---------------------------------------------------------------------------
 
+void CancelClientMouseTracking(HWND hwnd) noexcept {
+    if (!g_trackingClientMouse) return;
+    g_trackingClientMouse = false;
+    TRACKMOUSEEVENT request{sizeof(request), TME_CANCEL | TME_LEAVE, hwnd, 0};
+    TrackMouseEvent(&request);
+}
+
+void ClearClientHover() noexcept {
+    if (!g_tabs.dragging()) g_tabs.onMouseLeave();
+    g_toolbar.onMouseLeave();
+    g_statusBar.onMouseLeave();
+    g_welcome.onMouseLeave();
+    g_docList.onMouseLeave();  // 分隔条/滑块拖拽不在 leave 路径取消
+}
+
 LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_GETMINMAXINFO: {
@@ -5577,6 +6576,16 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_statusBar.attach(hwnd);
         // —— Scintilla 编辑器 ——
         g_editors.attach(hwnd);
+        g_editors.onMouseMove = []() noexcept {
+            // 客户区和非客户区滚动条都可能直接收到由列表进入的第一条 move。
+            // 不依赖父窗先收到 WM_MOUSELEAVE；首次跨窗清理后只做列表轻量空操作。
+            if (g_trackingClientMouse) {
+                CancelClientMouseTracking(g_mainWindow);
+                ClearClientHover();
+            } else {
+                g_docList.onMouseLeave();
+            }
+        };
         // g_editors.onUserEdited：内容事件订阅位（M4-B 草稿防抖经
         // DocumentManager.documentContentChanged 统一接线，此回调未使用；
         // SCN_MODIFIED 时光标尚未推进，此回调不做 UI 采样）
@@ -5597,6 +6606,9 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_docManager.activeDocumentChanged.subscribe([] { OnActiveDocumentChanged(); });
         g_docManager.documentModifiedChanged.subscribe(
             [](core::Document* doc) { OnDocumentModifiedChanged(doc); });
+        g_docManager.documentSavedInPlace.subscribe([](const core::Document& doc) {
+            if (PersistenceActive() && !g_restoring) g_drafts->onSavedInPlace(doc);
+        });
         g_docManager.documentContentChanged.subscribe(
             [](core::Document* doc) { OnDocumentContentChanged(doc); });
         g_docManager.documentMetadataChanged.subscribe(
@@ -5608,6 +6620,9 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (PersistenceActive() && !g_restoring) g_drafts->onDocumentClosed(doc);
             g_fileWatch.forget(doc->uid());
             g_fileWatchLastUrl.erase(doc->uid());
+            g_importedWatches.erase(doc->uid());
+            if (g_importWatchUid == doc->uid()) DetachImportedWatch();
+            g_startupTabPositions.erase(doc->uid());
             TriggerSessionSave();
         });
         // —— M4 防抖驱动定时器（200ms tick；会话 500ms / 草稿 1000ms 到期轮询）——
@@ -5615,7 +6630,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // —— 外部文件改动检测轮询（timer 7；间隔 g_watchIntervalMs，默认 1000ms；
         //     仅正常模式与 filewatch 自测模式启动——其他自测模式不启动，防干扰
         //     既有自测语义；filewatch 模式需要本定时器驱动检测与阶段推进）——
-        if (!SelftestModeActive() || g_selftestFileWatch) {
+        if (!SelftestModeActive() || g_selftestFileWatch || ListIoSelftestActive()) {
             SetTimer(hwnd, kTimerFileWatch, static_cast<UINT>(g_watchIntervalMs), nullptr);
         }
         // —— 初始布局（统一内容区布局：面板（默认隐藏）→ 编辑区 → 欢迎页）——
@@ -5665,11 +6680,8 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // 内，不触发）——悬停高亮与 TOPMOST tooltip 会残留到对话框关闭后；
         // 切换其他程序同样适用
         if (LOWORD(wParam) == WA_INACTIVE) {
-            if (!g_tabs.dragging()) g_tabs.onMouseLeave();  // 拖拽防御（同 WM_NCMOUSEMOVE 口径）
-            g_toolbar.onMouseLeave();
-            g_statusBar.onMouseLeave();
-            g_welcome.onMouseLeave();
-            g_docList.onMouseLeave();  // 拖拽态组件自不取消（同 Tabs 口径）
+            CancelClientMouseTracking(hwnd);
+            ClearClientHover();
         }
         InvalidateRect(hwnd, nullptr, FALSE);  // E2 边界线换色
         break;
@@ -5717,11 +6729,9 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_titleBar.onLButtonUp();
         break;
     case WM_NCMOUSEMOVE:
+        CancelClientMouseTracking(hwnd);
         g_titleBar.onNcMouseMove({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
-        if (!g_tabs.dragging()) {
-            // 拖拽中防御性跳过（捕获期间不会收到 NC 移动；即便到达也不清状态）
-            g_tabs.onMouseLeave();
-        }
+        ClearClientHover();
         break;
     case WM_NCMOUSELEAVE:
         g_titleBar.onNcMouseLeave();
@@ -5764,6 +6774,61 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // --selftest-dump 采样钩子（e2e 跨进程断言辅助；同步处理后文件即就绪）
         WriteSelftestDump();
         return 0;
+    case kMsgListIoSelftest:
+        if (!ListIoSelftestActive()) return 0;
+        switch (wParam) {
+        case 1:
+        case 2:
+            if (!g_menuState.documentListOperation) g_listIoTestAllow = wParam == 2;
+            RouteCommand(ui::Command::OpenDocumentList);
+            return 1;
+        case 3:
+            RouteCommand(ui::Command::SaveDocumentList);
+            return 1;
+        case 4:
+            RouteCommand(ui::Command::CancelDocumentList);
+            return 1;
+        case 5: {
+            if (g_watchTestGate) return 0;
+            const HANDLE gate = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!gate) return 0;
+            g_watchTestGate = std::shared_ptr<void>(gate, [](void* h) { CloseHandle(h); });
+            g_watchTestArm = true;
+            return 1;
+        }
+        case 6:
+            if (g_watchTestGate) SetEvent(g_watchTestGate.get());
+            g_watchTestGate.reset();
+            g_watchTestArm = false;
+            return 1;
+        case 7:
+            RouteCommand(ui::Command::Save);
+            return 1;
+        case 8:
+            RouteCommand(ui::Command::ReloadWithEncodingUtf8);
+            return 1;
+        case 9:
+            if (g_restoreTestGate) SetEvent(g_restoreTestGate.get());
+            g_restoreTestGate.reset();
+            return 1;
+        case 10:
+            g_watchTestFailBody = true;
+            return 1;
+        case 11:
+            g_watchTestFailBody = false;
+            return 1;
+        case 12:
+            if (lParam < 0 || lParam > 2) return 0;
+            g_listIoTestDraftChoice = static_cast<int>(lParam);
+            return 1;
+        case 13:
+            if (UiLocked() || g_deferredListRestores.empty()) return 0;
+            g_listIoTestOpenPath = g_deferredListRestores.front().entry.url;
+            RouteCommand(ui::Command::OpenDialog);
+            g_listIoTestOpenPath.reset();
+            return 1;
+        default: return 0;
+        }
     case kMsgSelftestCommand:
         // e2e 命令触发钩子：仅 --headless 测试形态响应（真实运行窗口不被
         // 外部 WM_APP+7 驱动；e2e 全部以 --headless 启动——见常量处注释）
@@ -5841,15 +6906,11 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_titleBar.setPressed(g_captionPress.visualButton());
             return 0;
         }
-        if (!g_trackingClientMouse) {
-            TRACKMOUSEEVENT t{};
-            t.cbSize = sizeof(t);
-            t.dwFlags = TME_LEAVE | TME_NONCLIENT;
-            t.hwndTrack = hwnd;
+        // 无界面自动化只通过消息驱动，不能让真实桌面的光标位置触发立即 leave。
+        if (!g_headless && !g_trackingClientMouse) {
+            TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, hwnd, 0};
             g_trackingClientMouse = TrackMouseEvent(&t) != FALSE;
         }
-        RECT client{};
-        GetClientRect(hwnd, &client);
         const UINT dpi = ui::WindowDpi(hwnd);
         const int capH = ui::Scale(ui::metrics::CaptionHeight, dpi);
         if (g_docList.draggingSplitter()) {
@@ -5879,14 +6940,20 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         break;
     }
-    case WM_MOUSELEAVE:
+    case WM_MOUSELEAVE: {
+        // 退出到子窗/非客户区会提前取消旧跟踪；若已快速返回并重新挂载，
+        // 旧的队列 leave 不得清除新 hover（有效 leave 到达时跟踪已停止）。
+        if (g_trackingClientMouse) {
+            TRACKMOUSEEVENT current{sizeof(current), TME_QUERY, hwnd, 0};
+            if (TrackMouseEvent(&current) && current.hwndTrack == hwnd &&
+                (current.dwFlags & (TME_LEAVE | TME_NONCLIENT)) == TME_LEAVE) {
+                return 0;
+            }
+        }
         g_trackingClientMouse = false;
-        g_tabs.onMouseLeave();
-        g_toolbar.onMouseLeave();
-        g_statusBar.onMouseLeave();
-        g_welcome.onMouseLeave();
-        g_docList.onMouseLeave();  // 清面板悬停/tooltip（拖拽态组件自不取消）
+        ClearClientHover();
         return 0;
+    }
     case WM_CAPTURECHANGED:
         // 主窗口鼠标捕获被夺走/释放（lParam = 获得捕获的新窗口句柄，无需处理）
         // → 取消标题栏窗口控制按钮按下会话（弹窗/系统夺走捕获：清按下状态、
@@ -6016,6 +7083,14 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         break;
     }
     case WM_TIMER:
+        if (wParam == kTimerListSessionRestore) {
+            TickDeferredListRestore();
+            return 0;
+        }
+        if (wParam == kTimerDocumentListIo) {
+            TickDocumentListIo();
+            return 0;
+        }
         g_tabs.onTimer(static_cast<UINT_PTR>(wParam));
         g_toolbar.onTimer(static_cast<UINT_PTR>(wParam));
         g_statusBar.onTimer(static_cast<UINT_PTR>(wParam));
@@ -6149,6 +7224,10 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // C4 热退出：无模态对话框打开时直接退出免提示（未保存修改经草稿保留，
         // 下次启动恢复）；模态期间拒绝关闭
         if (UiLocked()) return 0;
+        EndDocumentListWork();
+        StopDeferredListRestore();
+        DetachImportedWatch();
+        if (g_watchTestGate) SetEvent(g_watchTestGate.get());
         if (PersistenceActive()) {
             g_drafts->flushNow();  // 挂起草稿立即落盘（含防抖未到期的键入）
             g_sessionDebounce.cancel();
@@ -6199,6 +7278,10 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
     case WM_DESTROY:
+        EndDocumentListWork();
+        StopDeferredListRestore();
+        DetachImportedWatch();
+        if (g_watchTestGate) SetEvent(g_watchTestGate.get());
         g_editors.detach();
         g_toolbar.detach();
         g_statusBar.detach();
@@ -6240,6 +7323,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int nCmdShow)
                     // 并把窗口停泊到离屏坐标——弹出菜单/对话框以主窗口为锚，
                     // 停泊保证它们也渲染在屏幕外，自动化全程零可见元素
                     g_headless = true;
+                } else if (arg.starts_with(L"--selftest-list-io=")) {
+                    constexpr std::wstring_view prefix = L"--selftest-list-io=";
+                    g_listIoSelftestDir = arg.substr(prefix.size());
+                } else if (arg == L"--selftest-list-persist") {
+                    g_listIoTestPersist = true;
+                } else if (arg == L"--selftest-list-hold-restore") {
+                    g_listIoTestHoldRestore = true;
                 } else if (arg.rfind(L"--watch-interval-ms=", 0) == 0) {
                     // 外部文件改动检测轮询间隔（测试钩子；默认 1000ms）：正值
                     // 直接采用（filewatch 自测需要短值如 50 加速推进），≤0/
@@ -6461,6 +7551,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int nCmdShow)
         PostMessageW(hwnd, kMsgDocListSelftestStage, 0, 0);
     }
 
+    StartDeferredListRestore(hwnd); // 窗口和主循环就绪；此前不提交清单来源的文件 I/O。
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         // 窗口级快捷键拦截（Ctrl+N/O/S/W、Ctrl+Shift+S、Ctrl+Tab/Shift+Tab、

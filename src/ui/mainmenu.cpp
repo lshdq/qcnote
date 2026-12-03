@@ -76,6 +76,15 @@ MenuModel BuildMainMenu(const MainMenuState& state) {
         state.manualLanguage && state.effectiveLanguageId.empty();
     m.addSubmenuEntry(file, L"语言", language).enabled = state.hasActiveDocument;
 
+    // 清单独立于当前文档，即使无路径也允许调用以明确告知未生成列表。
+    m.addSeparator(file);
+    m.addItem(file, L"打开文档列表…", {}, Command::OpenDocumentList).enabled =
+        !state.documentListOperation && !state.documentListRestore;
+    m.addItem(file, L"保存文档列表…", {}, Command::SaveDocumentList).enabled =
+        !state.documentListOperation && !state.documentListRestore;
+    if (state.documentListOperation || state.documentListRestore)
+        m.addItem(file, L"取消文档列表操作", {}, Command::CancelDocumentList);
+
     // —— 编辑（列模式填充编号）——
     // 插入编号…：有活动文档且多光标态（选区数 ≥ 2）才可用；无快捷键（DEC-006）
     const int edit = m.addMenu(L"编辑");

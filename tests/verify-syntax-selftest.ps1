@@ -64,8 +64,7 @@ if (-not (Test-Path $ExePath)) {
 }
 $ExePath = (Resolve-Path $ExePath).Path
 
-$TempRoot = 'D:\temp\aiRunner\opencode\qcnote-syntax-selftest-20261125\e2e-syntax'
-Remove-Item -Recurse -Force $TempRoot -ErrorAction SilentlyContinue
+$TempRoot = Join-Path ($env:QCNOTE_TEST_RUN_ROOT ?? 'D:\temp\aiRunner\opencode') "qcnote-syntax-selftest-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Force -Path $TempRoot | Out-Null
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
@@ -485,10 +484,10 @@ try {
     $u10 = Join-Path $TempRoot 's10-user'
     $p10 = Start-App $u10 $script:DumpPath
     $main10 = Wait-MainWindow $p10
-    Send-Command $main10 $CMD_NEW   # Ctrl+N 等价 → 未命名-1
+    Send-Command $main10 $CMD_NEW   # Ctrl+N 等价 → new-1
     $d = Get-DumpJson $main10 $script:DumpPath
     Assert-Cond 'TC-011/新建未命名：纯文本渲染（language=plaintext + lexer 空）' `
-        ($null -ne $d -and $d.documents.Count -eq 1 -and $d.documents[0].name -eq '未命名-1' -and
+        ($null -ne $d -and $d.documents.Count -eq 1 -and $d.documents[0].name -eq 'new-1' -and
          $d.documents[0].language -eq 'plaintext' -and $d.documents[0].lexer -eq '') `
         ("name={0} lang={1} lexer='{2}'" -f $d.documents[0].name, $d.documents[0].language, $d.documents[0].lexer)
 
@@ -512,7 +511,7 @@ try {
     Start-Sleep -Milliseconds 400
     $d = Get-DumpJson $main10b $script:DumpPath
     Assert-Cond 'TC-010/重启：未命名草稿恢复（uid 匹配）+ 手动 Python 生效（装配）' `
-        ($null -ne $d -and $d.documents.Count -eq 1 -and $d.documents[0].name -eq '未命名-1' -and
+        ($null -ne $d -and $d.documents.Count -eq 1 -and $d.documents[0].name -eq 'new-1' -and
          $d.documents[0].content -eq $draftText -and
          $d.documents[0].language -eq 'python' -and $d.documents[0].lexer -eq 'python') `
         ("name={0} content='{1}' lang={2} lexer={3}" -f $d.documents[0].name, $d.documents[0].content, $d.documents[0].language, $d.documents[0].lexer)

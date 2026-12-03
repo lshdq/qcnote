@@ -195,6 +195,8 @@ public:
     // 实例窗口创建/销毁（M3-B：组装层挂多光标子类化等按窗口处理的组件）
     std::function<void(HWND)> onWindowCreated;
     std::function<void(HWND)> onWindowDestroyed;
+    // 客户区和非客户区鼠标移动的轻量旁路通知，不拦截 Scintilla 消息。
+    void (*onMouseMove)() noexcept = nullptr;
 
 private:
     struct Entry {

@@ -1,6 +1,7 @@
 #include "core/documentmanager.h"
 
 #include <algorithm>
+#include <string_view>
 #include <system_error>
 
 #include "core/localstorage.h"
@@ -16,6 +17,13 @@ namespace {
 std::filesystem::path preferredPath(const std::filesystem::path& path) {
     std::filesystem::path normalized = path;
     return normalized.make_preferred();
+}
+
+bool hasExactListPath(const std::vector<std::filesystem::path>& paths,
+                      const std::filesystem::path& candidate) {
+    return std::any_of(paths.cbegin(), paths.cend(), [&candidate](const auto& path) {
+        return path.native() == candidate.native();
+    });
 }
 } // namespace
 
@@ -84,47 +92,52 @@ bool DocumentManager::displayNameInUse(const std::wstring& name) const {
                        });
 }
 
-Document* DocumentManager::newDocument() {
-    // 编号器递增且跳过已占用显示名（M4 恢复未命名草稿沿用编号时防撞；
-    // 显示名冲突可能来自「文件名恰为 未命名-N 的已打开文档」等场景）
+namespace {
+constexpr std::wstring_view kNewDocumentPrefix = L"new-";
+// 草稿记录不是编号器状态。仅允许常规范围的编号推进，超出时仍保留显示名。
+constexpr std::size_t kMaxRestoredNumberDigits = 6;
+
+std::optional<std::uint64_t> restoredNewDocumentNumber(std::wstring_view name) {
+    if (!name.starts_with(kNewDocumentPrefix))
+        return std::nullopt;
+    name.remove_prefix(kNewDocumentPrefix.size());
+    // 只识别生成器形式的正整数（无前导零），位数上限也保证累乘不会溢出。
+    if (name.empty() || name.size() > kMaxRestoredNumberDigits || name.front() == L'0')
+        return std::nullopt;
+
+    std::uint64_t number = 0;
+    for (const wchar_t digit : name) {
+        if (digit < L'0' || digit > L'9')
+            return std::nullopt;
+        number = number * 10 + static_cast<std::uint64_t>(digit - L'0');
+    }
+    return number;
+}
+} // namespace
+
+std::wstring DocumentManager::nextNewDocumentName() {
     std::wstring name;
     do {
-        ++m_untitledCounter;
-        name = L"未命名-" + std::to_wstring(m_untitledCounter);
+        if (++m_newDocumentCounter == 0)
+            ++m_newDocumentCounter; // 无符号编号回绕时从 1 继续，仍逐个检查占用
+        name = std::wstring{kNewDocumentPrefix} + std::to_wstring(m_newDocumentCounter);
     } while (displayNameInUse(name));
-    return appendDocument(std::make_unique<Document>(std::move(name)));
+    return name;
+}
+
+Document* DocumentManager::newDocument() {
+    return appendDocument(std::make_unique<Document>(nextNewDocumentName()));
 }
 
 Document* DocumentManager::restoreUntitledDraft(const std::wstring& untitledName,
                                                 int insertIndex) {
-    // 显示名尽量沿用记录值；记录名形如 未命名-N 时推进计数器（后续 newDocument
-    // 跳过占用号），与现有文档 displayName 冲突时按计数器生成新名
-    //（旧 Qt 版 restoreUntitledDraft 同语义）
-    std::wstring name = untitledName;
-    if (name.empty()) {
-        ++m_untitledCounter;
-        name = L"未命名-" + std::to_wstring(m_untitledCounter);
-    } else {
-        constexpr wchar_t kPrefix[] = L"未命名-";
-        const size_t prefixLen = std::wcslen(kPrefix);
-        if (name.size() > prefixLen && name.compare(0, prefixLen, kPrefix) == 0) {
-            unsigned long n = 0;
-            bool digits = true;
-            for (size_t i = prefixLen; i < name.size(); ++i) {
-                if (name[i] < L'0' || name[i] > L'9') {
-                    digits = false;
-                    break;
-                }
-                n = n * 10 + static_cast<unsigned long>(name[i] - L'0');
-            }
-            if (digits)
-                m_untitledCounter = (std::max)(m_untitledCounter, static_cast<int>(n));
-        }
-    }
-    while (displayNameInUse(name)) {
-        ++m_untitledCounter;
-        name = L"未命名-" + std::to_wstring(m_untitledCounter);
-    }
+    if (const auto number = restoredNewDocumentNumber(untitledName))
+        m_newDocumentCounter = (std::max)(m_newDocumentCounter, *number);
+
+    // 旧「未命名-N」不参与新编号；只有空名或实际冲突才生成新名。
+    std::wstring name = untitledName.empty() || displayNameInUse(untitledName)
+                            ? nextNewDocumentName()
+                            : untitledName;
 
     auto doc = std::make_unique<Document>(std::move(name));
     Document* raw = doc.get();
@@ -152,6 +165,227 @@ std::vector<OpenError> DocumentManager::openPaths(const std::vector<std::filesys
     return failures;
 }
 
+DocumentListSnapshot DocumentManager::snapshotDocumentList() const {
+    DocumentListSnapshot snapshot;
+    snapshot.paths.reserve(m_documents.size());
+    for (const auto& doc : m_documents) {
+        if (doc->url().empty())
+            ++snapshot.skippedNoPath;
+        else
+            snapshot.paths.push_back(doc->url());
+    }
+    return snapshot;
+}
+
+std::optional<DocumentListMerge> DocumentManager::prepareDocumentListMerge(
+    const DocumentList& list, bool confirmed, bool detachable) const {
+    if (!confirmed && !list.paths().empty())
+        return std::nullopt;
+    DocumentListMerge batch;
+    batch.m_detachable = detachable;
+    batch.m_identityRevision = m_listIdentityRevision;
+    if (list.paths().empty())
+        return batch;
+    batch.m_known = documentListKnownPaths();
+    auto seen = batch.m_known;
+    for (const auto& path : list.paths()) {
+        if (hasExactListPath(seen, path))
+            continue;
+        seen.push_back(path);
+        batch.m_entries.push_back({path, detachable ? nullptr : storageForUrl(path)});
+    }
+    return batch;
+}
+
+std::vector<std::filesystem::path> DocumentManager::documentListKnownPaths() const {
+    std::vector<std::filesystem::path> known;
+    known.reserve(m_documents.size());
+    for (const auto& doc : m_documents) {
+        if (auto path = normalizeDocumentListPath(doc->url(), true))
+            known.push_back(std::move(*path));
+    }
+    return known;
+}
+
+std::uint64_t DocumentListMerge::currentIdentityRevision() const {
+    return m_identityRevision->load(std::memory_order_acquire);
+}
+
+const std::filesystem::path* DocumentListMerge::matchKnown(
+    const LocalFileId& identity, std::stop_token stop) {
+    // 缓存只筛可能匹配项；应用写入/改名/普通打开后重新索引，已匹配者
+    // 必须用当前属性句柄证实。外部把旧不匹配项换成同一文件时宁可保留。
+    if (m_pending->identityRevision != m_hintRevision) {
+        m_identityHints.clear();
+        m_hintRevision = m_pending->identityRevision;
+    }
+    for (const auto& path : m_known) {
+        if (stop.stop_requested()) break;
+        auto [hint, newlySeen] = m_identityHints.try_emplace(path);
+        if (newlySeen || hint->second == identity) {
+            ++m_identityProbes;
+            hint->second = LocalStorage::observeIdentity(documentListIoPath(path));
+            if (!stop.stop_requested() && hint->second == identity)
+                return &path;
+        }
+    }
+    return nullptr;
+}
+
+void DocumentListMerge::readLocalCandidate(std::stop_token stop, bool deduplicate) {
+    // 候选身份与正文取自同一句柄。再次核验先释放旧正文，避免驻留两份结果。
+    m_pending->loaded = std::optional<LoadedData>{};
+    m_pending->observation = {};
+    m_pending->duplicateOf.reset();
+    m_pending->identityRevision = currentIdentityRevision();
+    auto loaded = LocalStorage::readObserved(
+        documentListIoPath(m_entries[m_next].path), std::nullopt,
+        [&](const LocalFileObservation& observed) {
+            if (deduplicate && observed.identity) {
+                if (const auto* matching = matchKnown(*observed.identity, stop)) {
+                    m_pending->duplicateOf = *matching;
+                    return false;
+                }
+            }
+            return true;
+        }, stop);
+    if (loaded) {
+        m_pending->observation = std::move(loaded->observation);
+        if (loaded->bodyError)
+            m_pending->loaded = std::unexpected(std::move(*loaded->bodyError));
+        else
+            m_pending->loaded = std::move(loaded->data);
+    } else {
+        m_pending->loaded = std::unexpected(std::move(loaded.error()));
+    }
+}
+
+void DocumentListMerge::read(std::stop_token stop) {
+    readNext(m_known, stop);
+}
+
+void DocumentListMerge::readNext(std::vector<std::filesystem::path> known, std::stop_token stop) {
+    if (empty() || ready() || stop.stop_requested())
+        return;
+    m_known = std::move(known);
+    const auto& entry = m_entries[m_next];
+    m_pending.emplace();
+    if (hasExactListPath(m_known, entry.path))
+        return;
+    if (m_detachable || dynamic_cast<const LocalStorage*>(entry.storage)) {
+        readLocalCandidate(stop);
+    } else if (entry.storage) {
+        auto loaded = entry.storage->read(entry.path, std::nullopt);
+        if (loaded)
+            m_pending->loaded = std::optional<LoadedData>{std::move(*loaded)};
+        else
+            m_pending->loaded = std::unexpected(std::move(loaded.error()));
+    } else {
+        m_pending->loaded = std::unexpected(
+            StorageError{StorageErrorKind::UnsupportedScheme, L"不支持的存储类型。"});
+    }
+}
+
+bool DocumentListMerge::needsIdentityRecheck(const std::vector<std::filesystem::path>& known) const {
+    if (empty() || !m_pending || !m_pending->observation.identity
+        || !m_pending->loaded || hasExactListPath(known, m_entries[m_next].path))
+        return false;
+    const bool mutated = m_pending->identityRevision != currentIdentityRevision();
+    if (m_pending->duplicateOf)
+        return !m_pending->identityRechecked || mutated
+            || !hasExactListPath(known, *m_pending->duplicateOf);
+    if (m_pending->identityRechecked) return false;
+    if (mutated) return true;
+    if (std::equal(known.begin(), known.end(), m_known.begin(), m_known.end(),
+                  [](const auto& a, const auto& b) { return a.native() == b.native(); }))
+        return false;
+    return std::any_of(known.begin(), known.end(),
+                       [&](const auto& path) { return !hasExactListPath(m_known, path); });
+}
+
+void DocumentListMerge::recheckIdentities(std::vector<std::filesystem::path> known,
+                                          std::stop_token stop) {
+    if (stop.stop_requested() || !needsIdentityRecheck(known))
+        return;
+    m_known = std::move(known);
+    const bool deduplicate = !m_pending->identityRechecked;
+    m_pending->identityRechecked = true;
+    // 若核验后又有应用内改名/保存或见证标签消失，直接读正文保留，
+    // 不再尝试依据别名丢弃，因此最多一次核验 + 一次保守读取。
+    readLocalCandidate(stop, deduplicate);
+}
+
+std::vector<OpenError> DocumentManager::appendDocumentList(DocumentListMerge batch) {
+    std::vector<OpenError> failures;
+    const auto before = m_documents.size();
+    const auto publish = [&] {
+        if (m_documents.size() == before) return;
+        documentsChanged.emit();
+        if (!m_activeDocument) setActiveDocument(m_documents[before].get());
+    };
+    try {
+        while (!batch.empty()) {
+            const auto known = documentListKnownPaths();
+            if (!batch.ready()) batch.readNext(known);
+            if (batch.needsIdentityRecheck(known))
+                batch.recheckIdentities(known); // 同步入口，仅供非 UI 调用
+            for (auto& error : appendDocumentListStep(batch, known, {}, false))
+                failures.push_back(std::move(error));
+        }
+    } catch (...) { publish(); throw; }
+    publish();
+    return failures;
+}
+
+std::vector<OpenError> DocumentManager::appendDocumentListStep(
+    DocumentListMerge& batch, const std::vector<std::filesystem::path>& known,
+    const std::function<void(Document&, const std::optional<FileStatSample>&)>& beforeAdded,
+    bool publish) {
+    if (!batch.ready() || batch.empty() || batch.needsIdentityRecheck(known))
+        return {};
+    auto pending = std::move(*batch.m_pending);
+    batch.m_pending.reset();
+    const auto& path = batch.m_entries[batch.m_next++].path;
+    if (hasExactListPath(known, path))
+        return {};
+    if (!pending.loaded) {
+        auto message = std::move(pending.loaded.error().message);
+        if (message.empty()) message = L"无法读取文件内容。";
+        return {{path, std::move(message)}};
+    }
+    if (*pending.loaded) {
+        if (pending.identityRevision == batch.currentIdentityRevision()
+            && pending.identityRevision == batch.m_hintRevision)
+            batch.m_identityHints.insert_or_assign(path, pending.observation.identity);
+        insertListDocument(path, std::move(**pending.loaded), m_documents.size(), true,
+                           [&](Document& doc) { if (beforeAdded) beforeAdded(doc, pending.observation.stat); },
+                           publish);
+    }
+    return {};
+}
+
+Document* DocumentManager::insertListDocument(const std::filesystem::path& url, LoadedData data,
+                                               std::size_t index, bool activateIfNone,
+                                               const std::function<void(Document&)>& configure, bool publish) {
+    auto doc = std::make_unique<Document>(L"");
+    doc->applyLoadedState(preferredPath(url), std::move(data.content),
+                          data.lineEnding, data.encoding, data.hasBom);
+    doc->markFromDocumentList();
+    Document* const raw = doc.get();
+    m_documents.reserve(m_documents.size() + 1);
+    if (configure)
+        configure(*raw);
+    wireDocumentCallbacks(raw);
+    index = (std::min)(index, m_documents.size());
+    m_documents.insert(m_documents.begin() + static_cast<std::ptrdiff_t>(index), std::move(doc));
+    if (publish) {
+        documentsChanged.emit();
+        if (activateIfNone && !m_activeDocument)
+            setActiveDocument(raw);
+    }
+    return raw;
+}
+
 std::expected<Document*, OpenError>
 DocumentManager::openPath(const std::filesystem::path& rawPath, std::optional<TextEncoding> forced) {
     // 入口归一须在查重/存储分发之前：正斜杠形态的已打开文件能正确激活已有文档，
@@ -177,6 +411,7 @@ DocumentManager::openPath(const std::filesystem::path& rawPath, std::optional<Te
     auto doc = std::make_unique<Document>(L"");
     doc->applyLoadedState(path, std::move(loaded->content), loaded->lineEnding, loaded->encoding,
                           loaded->hasBom);
+    m_listIdentityRevision->fetch_add(1, std::memory_order_release);
     return appendDocument(std::move(doc));
 }
 
@@ -194,6 +429,17 @@ void DocumentManager::wireDocumentCallbacks(Document* doc) {
     doc->onContentChanged = [this, doc] { documentContentChanged.emit(doc); };
     doc->onModifiedChanged = [this, doc] { documentModifiedChanged.emit(doc); };
     doc->onMetadataChanged = [this, doc] { documentMetadataChanged.emit(doc); };
+}
+
+void DocumentManager::finishInPlaceSave(Document* doc) {
+    m_listIdentityRevision->fetch_add(1, std::memory_order_release);
+    // 写盘已完成；交接通知失败也不能改变正文保存的结果。
+    try {
+        documentSavedInPlace.emit(*doc);
+    } catch (...) {
+        // 清脏时仍按正常流程处理本标签缓存，未交接的旧版本保留。
+    }
+    doc->markSaved();
 }
 
 std::expected<void, StorageError> DocumentManager::save(Document* doc) {
@@ -214,7 +460,7 @@ std::expected<void, StorageError> DocumentManager::save(Document* doc) {
         storage->write(url, doc->content(), doc->encoding(), doc->hasBom(), doc->lineEnding());
     if (!written)
         return std::unexpected(written.error());
-    doc->markSaved(); // 写盘成功：基线重置为当前内容（清脏）
+    finishInPlaceSave(doc);
     return {};
 }
 
@@ -240,6 +486,7 @@ SaveAsResult DocumentManager::saveAs(Document* doc, const std::filesystem::path&
     if (!written)
         return SaveAsResult{false, written.error()};
 
+    m_listIdentityRevision->fetch_add(1, std::memory_order_release);
     doc->setUrl(path); // displayName 随 url 更新
     doc->markSaved();  // 写盘成功：基线重置（清脏）
 
@@ -292,6 +539,7 @@ std::expected<void, StorageError> DocumentManager::rename(Document* doc,
     if (!moved)
         return std::unexpected(moved.error()); // 失败透传（目标占用/源缺失/权限等）
 
+    m_listIdentityRevision->fetch_add(1, std::memory_order_release);
     /// 仅更新 url：displayName 随之，setUrl 触发 onMetadataChanged → 上层自动
     /// 刷新 Tab/标题/状态栏/会话记忆（代码着色：生效语言按 url 计算属性，
     /// 换扩展名时调用方经同一通知链自动重识别——与 saveAs 同语义）。不动
@@ -400,7 +648,7 @@ std::expected<void, StorageError> DocumentManager::saveWithEncoding(Document* do
         doc->setEncoding(previous); // 回滚（GBK 不可编码等失败时编码标记不产生误导）
         return std::unexpected(written.error()); // 磁盘未被触碰，基线不更新、脏标记保留
     }
-    doc->markSaved();
+    finishInPlaceSave(doc);
     return {};
 }
 

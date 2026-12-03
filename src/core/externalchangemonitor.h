@@ -97,6 +97,11 @@ public:
     /// url 为空（未命名）→ 等价 forget；查询失败（nullopt）→ 保持原快照
     /// （下轮 poll 按既有快照比对自愈，不误报）。
     void refreshBaseline(const Document& doc);
+    /// 后台监测接缝：只访问本类快照，不查询文件。
+    std::optional<FileStatSample> currentSample(const Document& doc) const;
+    std::optional<Verdict> observeSample(const Document& doc, FileStatSample sample,
+                                         bool contentMatches,
+                                         bool compareWithoutSnapshot = false);
     /// 记录「用户已对当前 stat 版本决策」（DEC-004「保留修改」）：把快照最近
     /// 采样记为已决策版本，同版本 poll 不再产出 Modified；stat 再变化恢复
     /// 产出。无快照时无操作。
@@ -132,6 +137,8 @@ private:
     /// 以 doc 当前 url + 给定采样整体重置快照（清除全部判定状态；stat 须已归一）
     void resetSnapshot(const Document& doc, FileStatSample stat);
     Snapshot* snapshotFor(const std::string& uid);
+    std::optional<Verdict> observe(const Document& doc, FileStatSample sample,
+                                   const std::function<bool()>& contentMatches);
 
     StatQuery m_statQuery;
     ContentQuery m_contentQuery;

@@ -18,6 +18,7 @@
 // （id 9：300ms 首延 → 每 tick 步进后重设 60ms，到边界停表保持按下态）；
 // 松手（任意坐标）/捕获丢失/失焦/外部重建数据统一收口，无残留计时器与捕获。
 #include "tabs.h"
+#include "documenticon.h"
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +36,24 @@ constexpr wchar_t kUnsavedMarkText[] = L"●";  // 未保存标记（形状即�
 constexpr wchar_t kNameScrollLeft[] = L"向左滚动标签";
 constexpr wchar_t kNameScrollRight[] = L"向右滚动标签";
 constexpr UINT_PTR kTipTimerId = 2;           // tooltip 延迟计时器 id（主窗口宿主 id 分配：1 会话轮询 / 2 Tab / 3 工具栏 / 4 状态栏 / 5 转发重试 / 6 Tab 拖拽让位动画（kDragAnimTimerId，tabs.h 公开）/ 7 外部文件改动检测（kTimerFileWatch）/ 8 文档列表 tooltip / 9 Tab 滚动按钮连发（kScrollRepeatTimerId，tabs.h 公开），见 main.cpp）
+
+struct TabLabelInsets {
+    int markLeft;
+    int iconLeft;
+    int labelLeft;
+    int rightPadding;
+};
+
+// 分配前测量与分配后几何共享装饰预算，避免文字自然宽与实际可画宽不一致。
+TabLabelInsets tabLabelInsets(bool modified, int markWidth, UINT dpi) {
+    const int left = Scale(modified ? tab_metrics::LeftMarginWithMark
+                                    : tab_metrics::LeftMarginPlain, dpi);
+    const int iconLeft = left + (modified ? markWidth + Scale(tab_metrics::MarkToIconSpacing, dpi)
+                                          : 0);
+    return {left, iconLeft, iconLeft + Scale(document_icon_metrics::Size, dpi) +
+                                      Scale(document_icon_metrics::LabelGap, dpi),
+            Scale(tab_metrics::RightPadding, dpi)};
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -123,16 +142,14 @@ TabStripGeometry ComputeTabStripGeometry(const std::vector<TabItem>& items, int 
         TabGeometry& t = g.tabs[static_cast<size_t>(i)];
         t.bounds = {x, top, x + w, top + h};
         t.hasMark = items[static_cast<size_t>(i)].modified;
-        int textLeft;
+        const auto insets = tabLabelInsets(t.hasMark, markWidthPx, dpi);
         if (t.hasMark) {
-            const int ml = Scale(tab_metrics::LeftMarginWithMark, dpi);
-            t.mark = {x + ml, top, x + ml + markWidthPx, top + h};
-            textLeft = t.mark.right + Scale(tab_metrics::MarkToLabelSpacing, dpi);
+            t.mark = {x + insets.markLeft, top, x + insets.markLeft + markWidthPx, top + h};
         } else {
             t.mark = {x, top, x, top + h};  // 空矩形
-            textLeft = x + Scale(tab_metrics::LeftMarginPlain, dpi);
         }
-        t.label = {textLeft, top, x + w - Scale(tab_metrics::RightPadding, dpi), top + h};
+        t.icon = DocumentIconRect(x + insets.iconLeft, t.bounds, dpi);
+        t.label = {x + insets.labelLeft, top, x + w - insets.rightPadding, top + h};
         // 分隔线规则（DEC-104）：index>0 且本标签非活动且左邻非活动；
         // 活动标签为凸起卡片，其两侧不画线（本标签活动 → 自身无线）
         t.separatorLeft = (i > 0 && !active && (i - 1) != activeIndex);
@@ -572,18 +589,21 @@ void TabStrip::recomputeNatural() const {
     ensureFonts();
     const UINT dpi = fontDpi_;
     naturalWidths_.assign(items_.size(), Scale(tab_metrics::MinWidth, dpi));
-    markWidthPx_ = 0;
+    markWidthPx_ = Scale(tab_metrics::MarkPixelSize, dpi);
     HDC dc = GetDC(nullptr);  // 屏幕 DC 测量（与渲染同字体，无需窗口 DC）
     if (!dc) {
         dirty_ = false;
         return;  // 测量不可用：自然宽退化为最小宽（分配算法仍成立）
     }
     SIZE sz{};
-    if (markFont_ &&
-        GetTextExtentPoint32W(dc, kUnsavedMarkText, 1, &sz)) {
-        markWidthPx_ = sz.cx;
+    const HGDIOBJ oldMark = markFont_ ? SelectObject(dc, markFont_) : nullptr;
+    if (oldMark) {
+        if (GetTextExtentPoint32W(dc, kUnsavedMarkText, 1, &sz)) {
+            markWidthPx_ = sz.cx;
+        }
+        SelectObject(dc, oldMark);
     }
-    const HGDIOBJ old = SelectObject(dc, labelFont_);
+    const HGDIOBJ old = labelFont_ ? SelectObject(dc, labelFont_) : nullptr;
     for (size_t i = 0; i < items_.size(); ++i) {
         int textW = 0;
         SIZE tsz{};
@@ -592,19 +612,10 @@ void TabStrip::recomputeNatural() const {
                                                    static_cast<int>(name.size()), &tsz)) {
             textW = tsz.cx;
         }
-        // 装饰宽：● 标记出现时（左边距 + 标记宽 + 间距）或纯左边距，再加右内边距；
-        // 无每标签关闭按钮（A2）
-        const int decor =
-            Scale(items_[i].modified ? tab_metrics::LeftMarginWithMark
-                                     : tab_metrics::LeftMarginPlain,
-                  dpi) +
-            (items_[i].modified
-                 ? markWidthPx_ + Scale(tab_metrics::MarkToLabelSpacing, dpi)
-                 : 0) +
-            Scale(tab_metrics::RightPadding, dpi);
-        naturalWidths_[i] = textW + decor;
+        const auto insets = tabLabelInsets(items_[i].modified, markWidthPx_, dpi);
+        naturalWidths_[i] = textW + insets.labelLeft + insets.rightPadding;
     }
-    SelectObject(dc, old);
+    if (old) SelectObject(dc, old);
     ReleaseDC(nullptr, dc);
     dirty_ = false;
 }
@@ -1294,7 +1305,7 @@ void TabStrip::paint(HDC dc) {
     const int sepHalf = Scale(tab_metrics::SeparatorHeight, dpi) / 2;
     const int n = static_cast<int>(g.tabs.size());
     // 拖拽视觉偏移（DEC-001）：被拖 Tab = followDx_（直接生效），邻居 = 动画当前值；
-    // 各 Tab 的 bounds/label/mark 统一 OffsetRect 平移后再画（仅横向，视觉 y 不变）
+    // 各 Tab 的 bounds/label/mark/icon 统一 OffsetRect 平移后再画（仅横向）
     const bool dragVis = dragging_ && dragFromIndex_ >= 0 && dragFromIndex_ < n;
     const auto dxOf = [&](int i) -> int {
         if (!dragVis) {
@@ -1357,7 +1368,7 @@ void TabStrip::paint(HDC dc) {
         }
     };
 
-    // —— 内容层单 Tab：● 标记 + 标签名（超长省略号；字体选择沿用原约定：
+    // —— 内容层单 Tab：● 标记 + 文件图标 + 标签名（超长省略号；字体选择沿用原约定：
     //    markFont 仅画标记期间切入，画完切回 labelFont）——
     const auto drawContent = [&](int i, const TabGeometry& t, int dx) {
         if (t.hasMark) {
@@ -1368,9 +1379,15 @@ void TabStrip::paint(HDC dc) {
                       DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
             SelectObject(dc, labelFont_);
         }
+        const auto& name = items_[static_cast<size_t>(i)].displayName;
+        const RECT icon = offset(t.icon, dx);
+        if (icon.right > g.area.left && icon.left < g.area.right) {
+            DrawDocumentIcon(dc, icon, dpi, ClassifyDocumentIcon(name), pal);
+        }
         SetTextColor(dc, ToColorRef(i == activeIndex_ ? pal.textPrimary : pal.textSecondary));
         RECT lr = offset(t.label, dx);
-        DrawTextW(dc, items_[static_cast<size_t>(i)].displayName.c_str(), -1, &lr,
+        if (lr.right <= lr.left) return;
+        DrawTextW(dc, name.c_str(), -1, &lr,
                   DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
     };
 

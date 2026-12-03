@@ -20,9 +20,12 @@ enum class Command : int {
     ReloadWithEncodingGbk,   // 文件▸编码▸通过编码重新加载▸GBK
     SaveWithEncodingUtf8,    // 文件▸编码▸通过编码保存▸UTF-8（当前编码项打勾）
     SaveWithEncodingGbk,     // 文件▸编码▸通过编码保存▸GBK
+    OpenDocumentList = 100,  // 文件▸打开文档列表…（不是 Ctrl+O）
+    SaveDocumentList,        // 文件▸保存文档列表…
+    CancelDocumentList,      // 文件▸取消文档列表操作（只在任务存在时）
 
     // —— 搜索（B5）——
-    FindDialog,     // 查找… Ctrl+F
+    FindDialog = 10,  // 查找… Ctrl+F（既有命令编号）
     ReplaceDialog,  // 替换… Ctrl+H
     FindNext,       // 下一个 F3
     FindPrevious,   // 上一个 Shift+F3
@@ -96,6 +99,9 @@ inline const wchar_t* CommandName(Command c) {
     case Command::ReloadWithEncodingGbk: return L"ReloadWithEncodingGbk";
     case Command::SaveWithEncodingUtf8: return L"SaveWithEncodingUtf8";
     case Command::SaveWithEncodingGbk: return L"SaveWithEncodingGbk";
+    case Command::OpenDocumentList: return L"OpenDocumentList";
+    case Command::SaveDocumentList: return L"SaveDocumentList";
+    case Command::CancelDocumentList: return L"CancelDocumentList";
     case Command::FindDialog: return L"FindDialog";
     case Command::ReplaceDialog: return L"ReplaceDialog";
     case Command::FindNext: return L"FindNext";

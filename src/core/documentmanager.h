@@ -1,6 +1,6 @@
 // qcnote 纯逻辑核心层：文档生命周期管理器（M2-A，旧 documentmanager.cpp 语义移植）。
 //
-// 职责：文档集合（有序，对应 Tab 顺序）+ 活动文档；新建（未命名-N 递增跳过
+// 职责：文档集合（有序，对应 Tab 顺序）+ 活动文档；新建（new-N 递增跳过
 // 占用）、打开（重复路径激活已有、失败收集不中断）、顺序重排（Tab 拖拽，
 // moveDocument 只改顺序不动活动指针）、保存/另存为（遮蔽其他已
 // 打开文档时写盘后从磁盘重载被遮蔽文档——旧初始化 DEC-008）、关闭（激活邻居）、
@@ -10,14 +10,21 @@
 // M4 会话/草稿同时订阅）；Document 级变更经单订阅回调接线后按文档转发。
 #pragma once
 
+#include <cstdint>
+#include <atomic>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "core/document.h"
+#include "core/documentlist.h"
+#include "core/externalchangemonitor.h"
+#include "core/localstorage.h"
 #include "core/format.h"
 #include "core/storage.h"
 
@@ -67,6 +74,55 @@ struct OpenError {
     std::wstring message;
 };
 
+struct DocumentListSnapshot {
+    std::vector<std::filesystem::path> paths;
+    std::size_t skippedNoPath = 0;
+};
+
+/// 清单合并批次在 UI 与后台之间移动，永不并发访问。只有使用独立本地存储
+/// 的批次可脱离管理器寿命；注册存储注入仅供同步使用。
+class DocumentListMerge {
+public:
+    DocumentListMerge(DocumentListMerge&&) = default;
+    DocumentListMerge& operator=(DocumentListMerge&&) = default;
+    bool empty() const { return m_next >= m_entries.size(); }
+    bool ready() const { return m_pending.has_value(); }
+    /// 仅计对已知路径的属性句柄探测，不含候选自己的正常读取。
+    std::size_t identityProbeCount() const { return m_identityProbes; }
+    void read(std::stop_token stop = {});
+    void readNext(std::vector<std::filesystem::path> known, std::stop_token stop = {});
+    /// 纯内存判断；暂定别名或新打开的路径需要一次后台核验。
+    bool needsIdentityRecheck(const std::vector<std::filesystem::path>& known) const;
+    void recheckIdentities(std::vector<std::filesystem::path> known, std::stop_token stop = {});
+
+private:
+    friend class DocumentManager;
+    DocumentListMerge() = default;
+    struct Entry {
+        std::filesystem::path path;
+        const DocumentStorage* storage;
+    };
+    std::uint64_t currentIdentityRevision() const;
+    const std::filesystem::path* matchKnown(const LocalFileId& identity, std::stop_token stop);
+    void readLocalCandidate(std::stop_token stop, bool deduplicate = true);
+    struct Pending {
+        std::expected<std::optional<LoadedData>, StorageError> loaded;
+        LocalFileObservation observation;
+        bool identityRechecked = false;
+        std::optional<std::filesystem::path> duplicateOf;
+        std::uint64_t identityRevision = 0;
+    };
+    std::vector<Entry> m_entries;
+    std::vector<std::filesystem::path> m_known;
+    std::shared_ptr<const std::atomic<std::uint64_t>> m_identityRevision;
+    std::unordered_map<std::filesystem::path, std::optional<LocalFileId>> m_identityHints;
+    std::uint64_t m_hintRevision = 0;
+    std::size_t m_identityProbes = 0;
+    std::optional<Pending> m_pending;
+    std::size_t m_next = 0;
+    bool m_detachable = false;
+};
+
 /// 另存为结果：写盘成败 + 可能的错误。
 /// written=false 且 error 有值：写盘失败（文档状态未变）；
 /// written=true 且 error 有值：写盘成功但被遮蔽文档从磁盘重载失败
@@ -103,15 +159,15 @@ public:
     void moveDocument(std::size_t from, std::size_t to);
 
     // —— 生命周期 ——
-    /// 新建「未命名-N」文档并激活；N 由编号器递增、跳过已占用显示名
+    /// 新建「new-N」文档并激活；N 由编号器递增、跳过已占用显示名
     Document* newDocument();
 
     /// 草稿恢复专用（M4-B）：按记录显示名与插入位置重建未命名文档。
     /// 不激活、不写内容——调用方随后 setCursorPosition + setContent（本函数
     /// 已触发 documentsChanged，编辑器实例与事件订阅就位，内容变化沿正常
-    /// 管线传播）。显示名沿用 untitledName（形如 未命名-N 时编号器推进到 N，
-    /// 后续 newDocument 跳过占用号；空名按编号器生成）；与现有文档 displayName
-    /// 冲突时编号器递增生成新名。insertIndex：-1 追加尾部；其余值（含越界
+    /// 管线传播）。显示名沿用 untitledName（含旧「未命名-N」）；仅规范的
+    /// new-N（1–999999）推进编号器。空名或与现有文档显示名冲突时，生成未占用的
+    /// new-N。insertIndex：-1 追加尾部；其余值（含越界
     /// 正数与非哨兵负数）钳制到 [0, count]（旧 Qt 版 qBound 同语义；B 层
     /// 计划值只产生 -1 或 ≥0，经 clampInsertIndex 后与此契约一致）。
     Document* restoreUntitledDraft(const std::wstring& untitledName, int insertIndex);
@@ -119,6 +175,31 @@ public:
     /// 批量打开：重复路径激活已有（编码不变更）；失败逐个收集返回（不中断后续）；
     /// 空路径跳过。成功打开的最后一个成为活动文档
     std::vector<OpenError> openPaths(const std::vector<std::filesystem::path>& paths);
+
+    /// 快照仅复制文件路径（标签顺序）；不读取正文或保存任何文档。
+    DocumentListSnapshot snapshotDocumentList() const;
+
+    /// 非空列表未确认时返回空，不探测任何条目。detachable=true 使用独立本地存储，
+    /// 无管理器/注册存储借用，供后台 I/O；false 支持同步注入。
+    std::optional<DocumentListMerge> prepareDocumentListMerge(
+        const DocumentList& list, bool confirmed, bool detachable = false) const;
+    std::vector<std::filesystem::path> documentListKnownPaths() const;
+
+    /// 消费已读批次：成功的新项按序追加，只在没有活动文档时激活第一项；
+    /// 仅对新增文档装配编辑器，单项失败集中返回。
+    std::vector<OpenError> appendDocumentList(DocumentListMerge batch);
+    /// UI 每次提交一项；如 needsIdentityRecheck 为 true，不消费当前项，须先在后台确认。
+    /// 在文档加入事件前为新文档登记后台监测，不涉及已有文档。
+    std::vector<OpenError> appendDocumentListStep(
+        DocumentListMerge& batch, const std::vector<std::filesystem::path>& known,
+        const std::function<void(Document&, const std::optional<FileStatSample>&)>& beforeAdded = {},
+        bool publish = true);
+
+    /// 将后台预读的一项按指定位置装配；调用方可先恢复元数据与登记 watcher。
+    Document* insertListDocument(const std::filesystem::path& url, LoadedData data,
+                                 std::size_t index, bool activateIfNone,
+                                 const std::function<void(Document&)>& configure = {},
+                                 bool publish = true);
 
     /// 单路径打开；forced 有值按指定编码解码（会话记忆编码/纠正识别错误入口）。
     /// 空路径返回 nullptr 成功值（跳过，不报错——旧 openSingle 语义）。
@@ -190,10 +271,13 @@ public:
     MulticastEvent<> activeDocumentChanged;       ///< 活动文档切换（含置空）
     MulticastEvent<Document*> documentClosed;     ///< 文档移除后、销毁前发出（可读 uid 清草稿）
     MulticastEvent<Document*> documentModifiedChanged; ///< 某文档脏↔干净翻转
+    /// 原位写盘明确成功后、markSaved 清脏前通知；另存/重载/放弃不发出。
+    MulticastEvent<const Document&> documentSavedInPlace;
     MulticastEvent<Document*> documentContentChanged;  ///< 某文档内容变化（草稿防抖/编辑器同步）
     MulticastEvent<Document*> documentMetadataChanged; ///< 某文档元数据变化（url/显示名/编码/换行/BOM/语言/光标）
 
 private:
+    void finishInPlaceSave(Document* doc);
     /// reloadWithEncoding / reloadFromDisk 共用实现（forced = nullopt 即自动
     /// 识别编码）：语义见两者注释（换行重探测/不置脏/光标钳制/事件传播）
     std::expected<void, StorageError> reloadInternal(Document* doc,
@@ -203,10 +287,14 @@ private:
     Document* appendDocument(std::unique_ptr<Document> doc);
     void wireDocumentCallbacks(Document* doc);
     bool displayNameInUse(const std::wstring& name) const;
+    std::wstring nextNewDocumentName();
 
     std::vector<std::unique_ptr<Document>> m_documents; // 有序（Tab 顺序）；管理器持有所有权
+    // 批次可脱离管理器寿命；后台只读取此代数，不引用 UI 或 Document。
+    std::shared_ptr<std::atomic<std::uint64_t>> m_listIdentityRevision =
+        std::make_shared<std::atomic<std::uint64_t>>(0);
     Document* m_activeDocument = nullptr;
-    int m_untitledCounter = 0; // 未命名编号器（单调递增，跨关闭不复位——旧版语义）
+    std::uint64_t m_newDocumentCounter = 0; // new-N 编号器（关闭文档不复位）
 
     std::vector<DocumentFormat*> m_formats; // 非拥有
     std::vector<DocumentStorage*> m_storages; // 非拥有

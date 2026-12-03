@@ -35,6 +35,8 @@ struct MainMenuState {
     /// 是否手动指定语言（false = 自动模式）。「自动」勾选 = false；
     /// 「纯文本」勾选 = true 且 effectiveLanguageId 为空
     bool manualLanguage = false;
+    bool documentListOperation = false; // 列表后台任务存在时提供取消项
+    bool documentListRestore = false;   // 会话后台恢复也可取消，保留未处理引用
 };
 
 // 构建主菜单（结构见需求 E1；菜单 id 布局见实现注释）

@@ -240,10 +240,9 @@ target_link_libraries(qcnote PRIVATE scintilla_lib lexilla_lib wil dwmapi comctl
 # manifest 由 qcnote.rc 嵌入（PerMonitorV2 DPI 声明 + Common-Controls 6.0 依赖，
 # DEC-001）；显式关闭链接器/mt 的 manifest 生成，避免默认 manifest 覆盖 rc 嵌入的资源
 target_link_options(qcnote PRIVATE /MANIFEST:NO)
-# rc.exe 不产出 depfile：显式声明 rc 对 manifest 文件的依赖，manifest 变更即
-# 触发 rc 重编（否则 Ninja 不感知，exe 会带着旧 manifest 被链接）
+# rc.exe 不产出 depfile：显式声明 manifest 和 ICO 的依赖，任一资源变更都触发 Ninja 重编 rc。
 set_source_files_properties(src/qcnote.rc PROPERTIES
-    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/qcnote.manifest")
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/qcnote.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/icons/qcnote.ico")
 # .rc 中图标相对路径（icons/qcnote.ico）依赖 rc.exe 的包含搜索路径：传入 src/ 目录
 target_include_directories(qcnote PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
@@ -259,6 +258,7 @@ add_library(qcnote_core STATIC
     src/core/format.cpp
     src/core/syntax.cpp
     src/core/document.cpp
+    src/core/documentlist.cpp
     src/core/documentmanager.cpp
     src/core/searchengine.cpp
     src/core/multicursor.cpp
@@ -278,7 +278,7 @@ target_link_libraries(qcnote_core PUBLIC bcrypt ole32 shell32)
 # M3-A 查找引擎：PCRE2-8 静态库（仅 searchengine.cpp 使用，PRIVATE——头文件不
 # 泄 PCRE2 类型；静态库链接依赖自动传播到 qcnote 应用与测试目标）
 target_link_libraries(qcnote_core PRIVATE pcre2_lib)
-# M4-A 草稿 JSON（vendored nlohmann v3.12.0）：仅 draftcachemanager.cpp 内部使用，
+# 草稿与文档列表 JSON（vendored nlohmann v3.12.0）：仅实现文件内部使用，
 # PRIVATE——头文件不泄 nlohmann 类型，消费者无需 include 路径
 target_include_directories(qcnote_core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor")
 
@@ -302,6 +302,7 @@ add_executable(test_core
     tests/test_core_encoding.cpp
     tests/test_core_storage.cpp
     tests/test_core_document.cpp
+    tests/test_core_documentlist.cpp
     tests/test_core_syntax.cpp
     tests/test_core_externalchange.cpp
 )
@@ -309,9 +310,13 @@ add_executable(test_core
 target_compile_definitions(test_core PRIVATE _CRT_SECURE_NO_WARNINGS CATCH_CONFIG_WCHAR)
 target_link_libraries(test_core PRIVATE Catch2::Catch2WithMain qcnote_core)
 add_test(NAME core COMMAND test_core)
-# 测试临时文件目录指向本任务临时区（缺失时测试内部回退 %TEMP%\qcnote-test-core）
+if(NOT DEFINED QCNOTE_TEST_TMP_ROOT)
+    string(RANDOM LENGTH 16 ALPHABET 0123456789abcdef QCNOTE_TEST_TMP_SUFFIX)
+    set(QCNOTE_TEST_TMP_ROOT "D:/temp/aiRunner/opencode/qcnote-ctest-${QCNOTE_TEST_TMP_SUFFIX}"
+        CACHE PATH "Temporary fixture root for qcnote filesystem tests")
+endif()
 set_tests_properties(core PROPERTIES ENVIRONMENT
-    "QCNOTE_TEST_TMP=D:/temp/aiRunner/opencode/qcnote-win32-rewrite-20261110183000/test-core")
+    "QCNOTE_TEST_TMP=${QCNOTE_TEST_TMP_ROOT}/test-core")
 
 # M1 UI 基建单测：主题 token 数学（Scale/BlendOver）、标题栏布局、
 # 按钮/边缘命中（含 DPI 200% 换算正确性的代码级验证）。
@@ -374,14 +379,20 @@ add_test(NAME tabs COMMAND test_tabs)
 # 滚轮消费/滚动条箭头-轨道-滑块/分隔条拖拽实时-Esc-提交-捕获丢失-失焦收口）。
 # doclist.cpp 复用 tabs.cpp 的 BuildTabContextMenu（右键命令集，含 titlebar 传递
 # 依赖）与 menu.cpp 的 MenuHost（单测不弹菜单——纯函数与数据接口为主，对齐
-# test_tabs 同款手法）；tooltip 路径仅在 attach 后可达，单测无窗口。
-add_executable(test_doclist tests/test_doclist.cpp src/ui/doclist.cpp src/ui/tabs.cpp
-                               src/ui/menu.cpp src/ui/theme.cpp src/ui/titlebar.cpp)
+# test_tabs 同款手法）；tooltip 另在不切换输入的私有桌面测试真实编辑器子类消息。
+add_executable(test_doclist tests/test_doclist.cpp tests/test_doclist_tooltip.cpp tests/test_manifest.rc
+                               src/ui/doclist.cpp src/ui/tabs.cpp
+                               src/ui/menu.cpp src/ui/theme.cpp src/ui/titlebar.cpp
+                               src/editor/scintillaedit.cpp)
 target_compile_options(test_doclist PRIVATE /std:c++latest /utf-8)
-target_compile_definitions(test_doclist PRIVATE UNICODE _UNICODE NOMINMAX WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+target_compile_definitions(test_doclist PRIVATE UNICODE _UNICODE NOMINMAX WINVER=0x0A00 _WIN32_WINNT=0x0A00
+    _CRT_SECURE_NO_WARNINGS)
 target_include_directories(test_doclist PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(test_doclist PRIVATE Catch2::Catch2WithMain gdi32 user32 dwmapi comctl32)
+target_link_libraries(test_doclist PRIVATE Catch2::Catch2WithMain gdi32 user32 dwmapi comctl32
+    qcnote_core scintilla_lib lexilla_lib)
+target_link_options(test_doclist PRIVATE /MANIFEST:NO)
 add_test(NAME doclist COMMAND test_doclist)
+set_tests_properties(doclist PROPERTIES ENVIRONMENT "QCNOTE_TEST_TMP=${QCNOTE_TEST_TMP_ROOT}/test-doclist")
 
 # M3-A U2/U4 单测：查找引擎（TC-U10~U17：纯文本/正则/无效模式/零长度跳过/
 # >10000 截断/替换展开/全部替换/环绕导航）与多光标纯逻辑（TC-U27/U28 纯化
@@ -405,7 +416,7 @@ target_link_libraries(test_session PRIVATE Catch2::Catch2WithMain qcnote_core)
 add_test(NAME session COMMAND test_session)
 # 测试临时目录指向本任务临时区（缺失时测试内部回退 %TEMP%\qcnote-test-core）
 set_tests_properties(session PROPERTIES ENVIRONMENT
-    "QCNOTE_TEST_TMP=D:/temp/aiRunner/opencode/qcnote-win32-rewrite-20261110183000/test-session")
+    "QCNOTE_TEST_TMP=${QCNOTE_TEST_TMP_ROOT}/test-session")
 
 # M5 平台层单测：单实例（TC-I04 降级路径的可测注入部分）与 shell 集成（TC-I11
 # 单元级）——互斥量名派生（基础域全局唯一/userdir 注入域）、WM_COPYDATA 载荷

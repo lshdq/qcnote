@@ -32,6 +32,8 @@ public:
     // —— 元数据 ——
     const std::string& uid() const;                 ///< 构造生成，不可变（无 setter）
     const std::filesystem::path& url() const;       ///< 空 = 未命名
+    bool fromDocumentList() const { return m_fromDocumentList; }
+    void markFromDocumentList() { m_fromDocumentList = true; }
     void setUrl(std::filesystem::path url);
     const std::wstring& displayName() const;        ///< url 文件名；无 url 时未命名名
     LineEnding lineEnding() const;
@@ -61,7 +63,9 @@ public:
     // —— 内容（UTF-8、LF、无 BOM）——
     const std::string& content() const;
     void setContent(std::string content);
-    bool modified() const;                          ///< content != 基线（计算属性）
+    /// 恢复未命名草稿。空副本仍代表待保存的数据，不等同于新建空白页。
+    void setRestoredUntitledContent(std::string content);
+    bool modified() const;                          ///< 内容相对基线变更，或恢复的空草稿尚未保存
     /// 全文 UTF-8 码点数（惰性缓存；仅内容变更时失效）。状态栏总字符数经
     /// SCN_UPDATEUI 每帧采样，此前每次全文档 O(N) 扫描是选区拖拽逐帧路径的
     /// 主要成本项——缓存后只有真正的内容编辑才重新计数。计数口径与
@@ -73,6 +77,9 @@ public:
     /// 磁盘是否被外部修改。内存内容一律 LF、无 BOM，与磁盘加载归一化后的
     /// 内容可直接比较
     std::string baselineHash() const;
+    bool baselineMatches(std::string_view content) const {
+        return std::string_view(m_baseline) == content;
+    }
 
     /// 保存成功专用：把基线重置为当前内容（此后 modified 必为 false）。
     /// 仅在写盘成功后调用（DocumentManager 负责）；已是干净态时不通知。
@@ -95,9 +102,11 @@ private:
     void updateDisplayName();
 
     std::string m_uid;                       ///< CoCreateGuid 字符串（不可变）
+    bool m_fromDocumentList = false;          ///< 会话恢复走可取消的后台路径
     std::filesystem::path m_url;
     std::string m_content;                   ///< UTF-8、LF
     std::string m_baseline;                  ///< 基线：上次加载/保存的内容
+    bool m_unsavedEmptyDraft = false;         ///< 仅恢复空的未命名草稿时建立
     std::wstring m_displayName;
     std::wstring m_untitledName;
     LineEnding m_lineEnding = LineEnding::Lf;

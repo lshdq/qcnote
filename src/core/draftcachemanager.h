@@ -17,7 +17,8 @@
 //  （「不保存」放弃路径）删条目；干净关闭无条目（DEC-003）；
 // - 恢复分类（restore，纯计划）：损坏/版本不符 → 静默删跳过；同 URL 去重
 //  （仅留 savedAt 最新，缺失按 0 最旧，平局按 uid 字典序保留较大者——
-//   确定性规则不依赖枚举顺序；落选立即删文件，DEC-009）；url 非空且磁盘
+//   确定性规则不依赖枚举顺序；落选立即删文件，DEC-009）；延期 URL 不做这一步去重，
+//   由后台恢复逐个认领版本；其余 url 非空且磁盘
 //   哈希==baselineHash → 静默恢复计划（应用为未保存修改，光标钳制，删条目）；
 //   哈希不符或文件缺失 → 冲突列表（DEC-006 单框汇总）；url 空 → 未命名重建
 //   计划（内容即缓存、沿用 untitledName）；未命名按会话绝对位置升序稳定
@@ -29,9 +30,11 @@
 
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <algorithm>
@@ -93,6 +96,8 @@ struct RestoreOutcome {
     /// 处理顺序：url 条目（条目文件名序）→ 未命名（会话位置升序，无位置最后）
     std::vector<DraftRestorePlan> restored;
     std::vector<DraftConflict> conflicts;
+    /// 只保留待后台恢复的 URL 与草稿文件路径；不在待恢复队列持有草稿正文。
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> deferredFiles;
 
     /// 激活计划：≥0 = 激活 restored[activatedRestoredIndex]；-1 = 维持会话恢复
     /// 设定的活动标签（activeBefore 复位，TC-015 不抢占语义）
@@ -139,6 +144,12 @@ public:
     /// 文档关闭（documentClosed 时序：移除后、销毁前）：仍脏 → 删条目（放弃即
     /// 真丢）；干净 → 仅摘出挂起（本就无条目）。挂起文档销毁前必须先经此通知
     void onDocumentClosed(Document* doc);
+    /// 延期草稿的交接：仅在同一正文成功写入目标缓存或原用户文件后清理旧缓存。
+    /// 返回的标志只在 UI 线程读写；false 时原会话引用仍需保留。
+    std::shared_ptr<const bool> trackRestoredDraft(
+        const Document& target, std::filesystem::path source, std::string contentHash);
+    /// 只接收已成功的原位保存通知，须在同步清脏回调之前。
+    void onSavedInPlace(const Document& doc);
     /// 防抖到期：true = 到期并已写出全部挂起条目（仅写仍 modified 的文档）
     bool flushDue(long long now);
     /// 立即写出全部挂起（失焦即写 DEC-003 / 退出兜底；无视到期）
@@ -152,7 +163,8 @@ public:
     /// @param session 会话数据（未命名位置/激活依据；B 层先跑会话恢复再调本函数）
     /// @param diskHash 磁盘状态查询（null 视为全部缺失 → 全部冲突）
     static RestoreOutcome restore(const std::filesystem::path& draftsDir, const SessionData& session,
-                                  DiskHashQuery diskHash);
+                                  DiskHashQuery diskHash,
+                                  const std::function<bool(const std::filesystem::path&)>& deferFile = {});
 
     /// 冲突解决（用户决策后由 M4-B 调用）：restore=true → 每个冲突一条计划
     ///（磁盘仍存在 → ApplyToUrlDoc；缺失 → NewUntitled 重建，DEC-006/007）；
@@ -171,6 +183,13 @@ public:
 private:
     void writePending();
 
+    struct RestoredDraft {
+        std::filesystem::path source;
+        std::filesystem::path originalUrl; // 无路径副本不能通过另存/后续普通保存认领原草稿
+        std::string contentHash;
+        std::shared_ptr<bool> retired;
+    };
+    std::unordered_map<const Document*, RestoredDraft> m_restoredDrafts;
     std::filesystem::path m_draftsDir;
     Clock m_clock;
     Debouncer m_debounce{1000};       ///< 1000ms 单触发（DEC-005）

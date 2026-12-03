@@ -74,7 +74,7 @@ constexpr int ItemHeight = 28;         // 条目行高（比 Tab 34 略紧凑，
                                        // ≥24 保证可点击目标尺寸）
 constexpr int LeftMarginWithMark = 8;  // 有未保存 ● 标记时的行左边距（对齐 Tab 条）
 constexpr int LeftMarginPlain = 10;    // 无标记时的行左边距
-constexpr int MarkToLabelSpacing = 5;  // ● 标记与标签文字的间距
+constexpr int MarkToIconSpacing = 5;   // ● 标记与文件图标的间距
 constexpr int RightPadding = 10;       // 标签文字右内边距（超宽 DT_END_ELLIPSIS 截断）
 constexpr int MarkPixelSize = 9;       // ● 标记字号（与 Tab 条同值）
 constexpr int LabelPixelSize = 12;     // 列表文字字号（与 Tab 条同 12px = 9pt@96dpi，
@@ -181,7 +181,7 @@ public:
 
     // —— 交互（main 转发；坐标为客户区）——
     void onMouseMove(POINT clientPt);   // 悬停/tooltip/拖拽中（捕获持续送坐标）
-    void onMouseLeave();                // 清 hover/tooltip（拖拽态不取消）
+    void onMouseLeave() noexcept;       // 清 hover/tooltip（拖拽态不取消；空闲无重绘）
     void onLButtonDown(POINT clientPt); // 命中条目→激活+记录按下；分隔条→起拖拽
                                         // （SetCapture 主窗口）；滚动条→箭头/轨道/滑块
     void onLButtonUp(POINT clientPt);   // 结束拖拽（提交）/清按下（no-op 安全）
@@ -209,6 +209,7 @@ public:
     //     交互全部可驱动，invalidateArea 对空 hwnd 安全）——
     int scrollOffsetForTest() const;          // 惰性钳制后的当前滚动偏移
     DocListGeometry geometryForTest() const;  // 完整几何（三方共用的同一来源）
+    bool tooltipPendingForTest() const { return tipDueTick_ != 0; }
     bool tooltipVisibleForTest() const { return tipVisible_; }
     int hoverIndexForTest() const { return hoverIndex_; }
     int maxWidthLogicalForTest() const { return maxWidthLogical_; }
@@ -225,7 +226,8 @@ private:
 
     // tooltip
     void armTooltipTimer();
-    void hideTooltip();
+    void cancelTooltipTimer() noexcept;
+    void hideTooltip() noexcept;
     void showTooltip();
     TOOLINFO makeToolInfo() const;
     std::wstring tooltipTextFor(int index) const;
@@ -256,7 +258,7 @@ private:
     void drawPanelContent(HDC dc, const DocListGeometry& g);
     void drawScrollbar(HDC dc, const DocListGeometry& g, const ThemePalette& pal, UINT dpi);
 
-    void invalidateArea() const;
+    void invalidateArea() const noexcept;
 
     HWND hwnd_{};
     MenuHost* menuHost_{};
@@ -295,7 +297,8 @@ private:
     mutable int markWidthPx_ = 0;    // ● 标记实测宽（ensureFonts 随字体一并测量）
 
     HWND tooltip_ = nullptr;
-    bool tipTimerArmed_ = false;
+    ULONGLONG tipDueTick_ = 0;        // GetTickCount64 到期时间；0 表示未起表
+    POINT tipClientPt_{};             // 最后一个条目鼠标坐标；不用全局光标定位提示
     bool tipVisible_ = false;
     std::wstring tipText_;           // tooltip 文本缓冲（控件持有指针期间须存活）
 };

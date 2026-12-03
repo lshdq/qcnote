@@ -21,6 +21,7 @@
 #include <commctrl.h>
 #include <utility>
 
+#include "documenticon.h"
 #include "tabs.h"  // BuildTabContextMenu / TabItem（右键菜单命令集复用）
 
 namespace ui {
@@ -29,20 +30,22 @@ namespace {
 constexpr wchar_t kUnsavedMarkText[] = L"●";  // 未保存标记（形状即线索，与 Tab 条同字形）
 constexpr wchar_t kEmptyHintText[] = L"无打开文档";  // 空态提示（textSecondary）
 
-// 行内子布局（● 标记区与文字区；行矩形 + token 推导，paint 专用——行矩形本身
+// 行内子布局（● 标记、图标与文字区；行矩形 + token 推导，paint 专用——行矩形本身
 // 来自 ComputeDocListGeometry，子区不参与命中故不入纯函数几何）
 void itemSubRects(const RECT& row, bool hasMark, int markW, UINT dpi, RECT& mark,
-                  RECT& label) {
+                  RECT& icon, RECT& label) {
+    int iconLeft;
     if (hasMark) {
         const int ml = Scale(doclist_metrics::LeftMarginWithMark, dpi);
         mark = {row.left + ml, row.top, row.left + ml + markW, row.bottom};
-        label = {mark.right + Scale(doclist_metrics::MarkToLabelSpacing, dpi), row.top,
-                 row.right - Scale(doclist_metrics::RightPadding, dpi), row.bottom};
+        iconLeft = mark.right + Scale(doclist_metrics::MarkToIconSpacing, dpi);
     } else {
         mark = {row.left, row.top, row.left, row.bottom};  // 空矩形
-        label = {row.left + Scale(doclist_metrics::LeftMarginPlain, dpi), row.top,
-                 row.right - Scale(doclist_metrics::RightPadding, dpi), row.bottom};
+        iconLeft = row.left + Scale(doclist_metrics::LeftMarginPlain, dpi);
     }
+    icon = DocumentIconRect(iconLeft, row, dpi);
+    label = {icon.right + Scale(document_icon_metrics::LabelGap, dpi), row.top,
+             row.right - Scale(doclist_metrics::RightPadding, dpi), row.bottom};
 }
 
 // 点入矩形（右/下开区间，与项目命中口径一致）
@@ -243,12 +246,13 @@ std::wstring AccessibleDocListName(const DocListItem& item) {
 // ---------------------------------------------------------------------------
 
 void DocListPanel::attach(HWND hwnd, MenuHost* menuHost) {
-    hwnd_ = hwnd;
-    menuHost_ = menuHost;
+    hideTooltip();  // 重复 attach 时先在旧宿主停表、收起提示
     if (tooltip_) {  // 重复 attach 防御：先拆旧 tooltip（防窗口句柄泄漏）
         DestroyWindow(tooltip_);
         tooltip_ = nullptr;
     }
+    hwnd_ = hwnd;
+    menuHost_ = menuHost;
     // tooltip 控件（comctl32，系统 DLL）：手动 TRACK 模式，延迟自行计时
     // （与 TabStrip 同款做法；宿主 timer id = kDocListTooltipTimerId）
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_WIN95_CLASSES};
@@ -261,7 +265,10 @@ void DocListPanel::attach(HWND hwnd, MenuHost* menuHost) {
     if (tooltip_) {
         SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, 400);
         TOOLINFO ti = makeToolInfo();
-        SendMessageW(tooltip_, TTM_ADDTOOL, 0, reinterpret_cast<LPARAM>(&ti));
+        if (!SendMessageW(tooltip_, TTM_ADDTOOL, 0, reinterpret_cast<LPARAM>(&ti))) {
+            DestroyWindow(tooltip_);
+            tooltip_ = nullptr;
+        }
     }
 }
 
@@ -578,15 +585,14 @@ void DocListPanel::onMouseMove(POINT clientPt) {
     }
     // 悬停（条目）
     const int hit = hitItem(clientPt);
+    if (hit >= 0) tipClientPt_ = clientPt;
     if (hit != hoverIndex_) {
         hoverIndex_ = hit;
         invalidateArea();
+        hideTooltip();
         if (hit >= 0) {
             // 进入新条目：隐藏旧 tooltip + 重计 600ms 延迟（文本在触发时取当前 hover）
-            hideTooltip();
             armTooltipTimer();
-        } else {
-            hideTooltip();
         }
     }
     // 悬停（滚动条部件 + 分隔条热区）
@@ -602,19 +608,19 @@ void DocListPanel::onMouseMove(POINT clientPt) {
     }
 }
 
-void DocListPanel::onMouseLeave() {
+void DocListPanel::onMouseLeave() noexcept {
     // 拖拽态不取消（捕获期间光标短暂离窗是正常拖拽——对齐 Tab 条）
     if (splitterDrag_ || thumbDrag_) {
         return;
     }
-    if (hoverIndex_ != -1) {
-        hoverIndex_ = -1;
-    }
+    const bool repaint = hoverIndex_ != -1 || sbHover_ != SbPart::None ||
+                         splitterHover_ || pressedIndex_ != -1;
+    hoverIndex_ = -1;
     sbHover_ = SbPart::None;
     splitterHover_ = false;
     pressedIndex_ = -1;
     hideTooltip();
-    invalidateArea();
+    if (repaint) invalidateArea();  // 编辑区连续移动时，不重复失效面板
 }
 
 void DocListPanel::onLButtonDown(POINT clientPt) {
@@ -699,11 +705,14 @@ bool DocListPanel::onKeyDown(UINT vk) {
 }
 
 void DocListPanel::onTimer(UINT_PTR timerId) {
-    if (timerId != kDocListTooltipTimerId) {
+    if (timerId != kDocListTooltipTimerId || tipDueTick_ == 0 ||
+        ::GetTickCount64() < tipDueTick_) {
+        // KillTimer 不移除已入队的 WM_TIMER：忽略取消后的消息，也不能让它提前
+        // 触发快速折返后新一轮的 tooltip（或误杀新计时器）。
         return;
     }
-    tipTimerArmed_ = false;  // 一次性
-    if (visible_ && hoverIndex_ >= 0 && hoverIndex_ < static_cast<int>(items_.size())) {
+    cancelTooltipTimer();  // Win32 的 WM_TIMER 默认周期触发；到期实际 KillTimer
+    if (visible_ && hoverIndex_ >= 0 && hitItem(tipClientPt_) == hoverIndex_) {
         showTooltip();
     }
 }
@@ -1006,41 +1015,51 @@ TOOLINFO DocListPanel::makeToolInfo() const {
 }
 
 void DocListPanel::armTooltipTimer() {
-    if (hwnd_ && !tipTimerArmed_) {
-        SetTimer(hwnd_, kDocListTooltipTimerId, doclist_metrics::TooltipDelayMs, nullptr);
-        tipTimerArmed_ = true;
+    if (hwnd_ && tooltip_ && tipDueTick_ == 0) {
+        const auto due = ::GetTickCount64() + doclist_metrics::TooltipDelayMs;
+        if (SetTimer(hwnd_, kDocListTooltipTimerId, doclist_metrics::TooltipDelayMs, nullptr)) {
+            tipDueTick_ = due;
+        }
     }
 }
 
-void DocListPanel::hideTooltip() {
-    if (tipTimerArmed_ && hwnd_) {
-        KillTimer(hwnd_, kDocListTooltipTimerId);
-        tipTimerArmed_ = false;
+void DocListPanel::cancelTooltipTimer() noexcept {
+    if (tipDueTick_ != 0) {
+        tipDueTick_ = 0;
+        if (hwnd_) KillTimer(hwnd_, kDocListTooltipTimerId);
     }
-    if (tipVisible_ && tooltip_) {
-        TOOLINFO ti = makeToolInfo();
-        SendMessageW(tooltip_, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&ti));
+}
+
+void DocListPanel::hideTooltip() noexcept {
+    cancelTooltipTimer();
+    if (tipVisible_) {
         tipVisible_ = false;
+        if (tooltip_) {
+            TOOLINFO ti = makeToolInfo();
+            SendMessageW(tooltip_, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&ti));
+        }
     }
 }
 
 void DocListPanel::showTooltip() {
-    if (!tooltip_ || !hwnd_) {
+    if (!tooltip_ || !hwnd_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_)) {
         return;
     }
     if (hoverIndex_ < 0 || hoverIndex_ >= static_cast<int>(items_.size())) {
         return;
     }
     tipText_ = tooltipTextFor(hoverIndex_);
-    // 定位：光标右下（屏幕坐标，钳制在所在显示器工作区内）
-    POINT cursor{};
-    GetCursorPos(&cursor);
+    // 定位到触发悬停的消息坐标，不读其他窗口上的物理鼠标。离屏宿主的提示
+    // 同样留在离屏位置；只有锚点在显示器上时才限制到该屏工作区。
+    POINT cursor = tipClientPt_;
+    if (!ClientToScreen(hwnd_, &cursor)) return;
     const UINT dpi = dpi_;
     int x = cursor.x + Scale(12, dpi);
     int y = cursor.y + Scale(16, dpi);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    if (GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mi)) {
+    const HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL);
+    if (monitor && GetMonitorInfoW(monitor, &mi)) {
         const int workLeft = static_cast<int>(mi.rcWork.left);
         const int workRight = static_cast<int>(mi.rcWork.right);
         const int workBottom = static_cast<int>(mi.rcWork.bottom);
@@ -1050,8 +1069,8 @@ void DocListPanel::showTooltip() {
     TOOLINFO ti = makeToolInfo();
     SendMessageW(tooltip_, TTM_UPDATETIPTEXT, 0, reinterpret_cast<LPARAM>(&ti));
     SendMessageW(tooltip_, TTM_TRACKPOSITION, 0, MAKELPARAM(x, y));
-    SendMessageW(tooltip_, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&ti));
     tipVisible_ = true;
+    SendMessageW(tooltip_, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&ti));
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,11 +1103,13 @@ void DocListPanel::ensureFonts() const {
     // ● 标记实测宽（与渲染同字体；测量失败回退字号逻辑宽换算）
     markWidthPx_ = Scale(doclist_metrics::MarkPixelSize, dpi_);
     HDC dc = GetDC(nullptr);  // 屏幕 DC 测量（与渲染同字体，无需窗口 DC）
-    if (dc && markFont_) {
+    const HGDIOBJ old = dc && markFont_ ? SelectObject(dc, markFont_) : nullptr;
+    if (old) {
         SIZE sz{};
         if (GetTextExtentPoint32W(dc, kUnsavedMarkText, 1, &sz)) {
             markWidthPx_ = sz.cx;
         }
+        SelectObject(dc, old);
     }
     if (dc) {
         ReleaseDC(nullptr, dc);
@@ -1198,9 +1219,9 @@ void DocListPanel::drawPanelContent(HDC dc, const DocListGeometry& g) {
                 FillRect(dc, &ind, ib);
                 DeleteObject(ib);
             }
-            // ● 标记 + 标签（超宽 DT_END_ELLIPSIS；markFont 仅画标记期间切入）
-            RECT mark{}, label{};
-            itemSubRects(row, it.modified, markWidthPx_, dpi, mark, label);
+            // ● 标记 + 文件图标 + 标签（超宽 DT_END_ELLIPSIS）
+            RECT mark{}, icon{}, label{};
+            itemSubRects(row, it.modified, markWidthPx_, dpi, mark, icon, label);
             if (it.modified && markFont_) {
                 SelectObject(dc, markFont_);
                 SetTextColor(dc, ToColorRef(pal.unsavedMark));
@@ -1210,6 +1231,7 @@ void DocListPanel::drawPanelContent(HDC dc, const DocListGeometry& g) {
                     SelectObject(dc, labelFont_);
                 }
             }
+            DrawDocumentIcon(dc, icon, dpi, ClassifyDocumentIcon(it.displayName), pal);
             SetTextColor(dc, ToColorRef(active ? pal.textPrimary : pal.textSecondary));
             DrawTextW(dc, it.displayName.c_str(), -1, &label,
                       DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -1289,7 +1311,7 @@ void DocListPanel::drawScrollbar(HDC dc, const DocListGeometry& g, const ThemePa
     DeleteObject(thb);
 }
 
-void DocListPanel::invalidateArea() const {
+void DocListPanel::invalidateArea() const noexcept {
     if (!hwnd_) {
         return;
     }

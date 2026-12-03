@@ -42,10 +42,7 @@ if (-not (Test-Path $ExePath)) {
 }
 $ExePath = (Resolve-Path $ExePath).Path
 
-$TempRoot = 'D:\temp\aiRunner\opencode\qcnote-edge-hittest-e2e-20261111'
-if (-not $KeepTemp) {
-    Remove-Item -Recurse -Force $TempRoot -ErrorAction SilentlyContinue
-}
+$TempRoot = Join-Path ($env:QCNOTE_TEST_RUN_ROOT ?? 'D:\temp\aiRunner\opencode') "qcnote-edge-hittest-e2e-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Force -Path $TempRoot | Out-Null
 $UserDir = Join-Path $TempRoot 'profile'
 $DumpPath = Join-Path $TempRoot 'state-dump.json'

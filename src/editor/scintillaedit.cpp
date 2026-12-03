@@ -26,8 +26,14 @@ namespace {
 // 命中区则返回 HTTRANSPARENT（Windows 会把该命中消息落到下层/父窗口，由父
 // 窗口处理 resize 光标与拖拽）；其余一律走默认处理，不影响文本交互。
 LRESULT CALLBACK EdgeHitSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
-                                     UINT_PTR /*id*/, DWORD_PTR /*ref*/) {
+                                     UINT_PTR /*id*/, DWORD_PTR ref) {
     switch (msg) {
+    case WM_MOUSEMOVE:
+    case WM_NCMOUSEMOVE:
+        // 编辑区及其非客户区滚动条不会将 move 转发给父窗口。旁路通知组装层，
+        // 不消费消息、不改变光标/选区拖拽/滚动条的原子类链。
+        if (auto notify = reinterpret_cast<EditorHost*>(ref)->onMouseMove) notify();
+        break;
     case WM_NCDESTROY:
         // 窗口销毁时撤销本子类化（防悬挂）；继续默认流程走原销毁路径
         ::RemoveWindowSubclass(hwnd, EdgeHitSubclassProc, kEdgeHitSubclassId);
@@ -120,7 +126,8 @@ HWND EditorHost::createEditor() {
         // F6：子类化拦截 WM_NCHITTEST 做边缘缩放透传（过程见文件头匿名
         // namespace）；与组装层 onWindowCreated 挂的多光标子类化并存
         //（后挂者先收消息，两者对彼此关心的消息均不拦截冲突）。
-        ::SetWindowSubclass(sci, EdgeHitSubclassProc, kEdgeHitSubclassId, 0);
+        ::SetWindowSubclass(sci, EdgeHitSubclassProc, kEdgeHitSubclassId,
+                            reinterpret_cast<DWORD_PTR>(this));
     }
     return sci;
 }

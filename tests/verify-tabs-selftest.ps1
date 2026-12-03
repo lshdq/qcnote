@@ -27,7 +27,9 @@ if (-not (Test-Path $ExePath)) {
 }
 $ExePath = (Resolve-Path $ExePath).Path
 
-$result = Join-Path $root 'build-win\tabs-selftest-result.txt'
+$workDir = Join-Path ($env:QCNOTE_TEST_RUN_ROOT ?? 'D:\temp\aiRunner\opencode') "qcnote-tabs-selftest-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $workDir | Out-Null
+$result = Join-Path $workDir 'tabs-selftest-result.txt'
 if (Test-Path $result) { Remove-Item $result -Force }
 
 $fail = $false

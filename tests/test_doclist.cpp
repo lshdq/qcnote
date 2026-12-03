@@ -14,8 +14,14 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
+#include <set>
+#include <string>
 #include <vector>
 
+#include "core/documentmanager.h"
+#include "test_core_common.h"
+#include "ui/documenticon.h"
 #include "ui/doclist.h"
 #include "ui/tabs.h"
 
@@ -812,7 +818,104 @@ bool AnyPixelDiffers(const MemCanvas& c, const RECT& r, COLORREF bg) {
     return false;
 }
 
+std::string StrokeMask(const MemCanvas& c, const RECT& r, COLORREF background) {
+    std::string mask;
+    for (int y = r.top; y < r.bottom; ++y)
+        for (int x = r.left; x < r.right; ++x)
+            mask += c.px(x, y) == background ? '.' : '#';
+    return mask;
+}
+
 }  // namespace
+
+TEST_CASE("文件类型图标：8 类词法与非颜色形状、DPI、两主题", "[doclist][paint][icon]") {
+    using Kind = DocumentIconKind;
+    const std::array fixtures{
+        std::pair{L"中文 名.MD", Kind::Markdown}, std::pair{L"nested.data.JSONC", Kind::Json},
+        std::pair{L"header.CPP", Kind::Source}, std::pair{L"page.HTML", Kind::Markup},
+        std::pair{L"settings.TOML", Kind::Config}, std::pair{L"server.LOG", Kind::Log},
+        std::pair{L"note.TXT", Kind::Text}, std::pair{L"unknown.ext", Kind::Generic},
+    };
+    CHECK(ClassifyDocumentIcon(L"new-1") == Kind::Generic);
+    CHECK(ClassifyDocumentIcon(L"filename.") == Kind::Generic);
+    MemCanvas canvas(84, 84);
+    REQUIRE(canvas.ok());
+    for (UINT dpi : {96u, 192u}) {
+        const int expectedSize = dpi == 96 ? 14 : 28;
+        const RECT icon = DocumentIconRect(20, {10, 0, 70, 80}, dpi);
+        CHECK(RectEq(icon, 20, (80 - expectedSize) / 2, 20 + expectedSize, (80 + expectedSize) / 2));
+        std::set<std::string> lightMasks;
+        for (const auto* palette : {&LightPalette(), &DarkPalette()}) {
+            std::set<std::string> masks;
+            for (const auto& [name, kind] : fixtures) {
+                canvas.refill();
+                CHECK(ClassifyDocumentIcon(name) == kind);
+                DrawDocumentIcon(canvas.dc, icon, dpi, kind, *palette);
+                const auto mask = StrokeMask(canvas, icon, kPaintSentinel);
+                REQUIRE(mask.find('#') != std::string::npos);
+                CHECK(masks.insert(mask).second); // 八种形状分别可辨，不依赖颜色。
+                CHECK(canvas.px(icon.left - 1, (icon.top + icon.bottom) / 2) == kPaintSentinel);
+                CHECK(canvas.px(icon.right, (icon.top + icon.bottom) / 2) == kPaintSentinel);
+            }
+            if (lightMasks.empty()) lightMasks = std::move(masks);
+            else CHECK(masks == lightMasks);
+        }
+    }
+}
+
+TEST_CASE("另存为/改名元数据更新标签和列表文件名，列表实际重绘改换图标",
+          "[doclist][paint][icon]") {
+    testutil::TempDir dir(L"list-icon");
+    core::DocumentManager manager;
+    const auto doc = manager.newDocument();
+    doc->setContent("content");
+    TabStrip tabs;
+    tabs.setItems({{doc->displayName(), true}});
+    for (UINT dpi : {96u, 192u}) {
+        CAPTURE(dpi);
+        DocListPanel panel;
+        panel.layout({0, 0, 1000, 240}, dpi);
+        panel.setVisible(true);
+        panel.setItems({{doc->displayName()}});
+        const auto subscription = manager.documentMetadataChanged.subscribe([&](core::Document* changed) {
+            if (changed == doc) {
+                tabs.setDisplayName(0, doc->displayName());
+                panel.setDisplayName(0, doc->displayName());
+            }
+        });
+        MemCanvas canvas(420, 250);
+        REQUIRE(canvas.ok());
+        const RECT icon = DocumentIconRect(Scale(10, dpi), {0, 0, 420, Scale(28, dpi)}, dpi);
+        const auto background = ToColorRef(CurrentPalette().titleBarBackground);
+        const auto paintIconMask = [&] {
+            canvas.refill();
+            panel.paint(canvas.dc);
+            return StrokeMask(canvas, icon, background);
+        };
+        const auto before = paintIconMask();
+        auto result = manager.saveAs(doc, dir.file(dpi == 96 ? L"first.MD" : L"next.MD"));
+        REQUIRE(result.written);
+        CHECK(tabs.item(0).displayName == doc->displayName());
+        CHECK(panel.item(0).displayName == doc->displayName());
+        const auto markdown = paintIconMask();
+        CHECK(markdown != before);
+        REQUIRE(manager.rename(doc, dir.file(dpi == 96 ? L"first.JSON" : L"next.JSON")).has_value());
+        CHECK(tabs.item(0).displayName == doc->displayName());
+        CHECK(panel.item(0).displayName == doc->displayName());
+        CHECK(paintIconMask() != markdown);
+        manager.documentMetadataChanged.unsubscribe(subscription);
+
+        const auto geometry = ComputeTabStripGeometry({tabs.item(0)}, 0, {Scale(72, dpi)}, 0,
+                                                       {0, 0, 420, 80}, dpi, 0);
+        REQUIRE(geometry.tabs.size() == 1);
+        const auto& layout = geometry.tabs.front();
+        CHECK(layout.icon.right - layout.icon.left == Scale(14, dpi));
+        CHECK(layout.label.left - layout.icon.right == Scale(4, dpi));
+        CHECK(layout.label.right > layout.label.left); // 最窄标签仍有独立文字空间。
+        panel.detach();
+    }
+    tabs.detach();
+}
 
 TEST_CASE("DocList paint：双缓冲输出逐点与色板一致（浅深两主题）+ 面板外哨兵存活",
           "[doclist][paint]") {
@@ -838,12 +941,13 @@ TEST_CASE("DocList paint：双缓冲输出逐点与色板一致（浅深两主�
         // 悬停行（第 3 行）= 底色叠 hover
         CHECK(canvas.px(200, 40 + 56 + 14) ==
               ToColorRef(BlendOver(pal.titleBarBackground, pal.hover)));
-        // ● 标记（第 1 行）字形落笔：标记区内存在非底色像素（标签自 x≈42 起，
-        // 扫描窗避开）
+        // ● 标记（第 1 行）字形落笔：扫描窗在文件类型图标左边。
         RECT markScan{26, 44, 40, 64};
         CHECK(AnyPixelDiffers(canvas, markScan, bg));
-        // 标签文字落笔（第 2 行 "b"：标签区自 x = 20+10 = 30 起）
-        RECT labelScan{30, 44 + 28, 40, 64 + 28};
+        // 标签文字落笔：x = 20 + 10 + 14 + 4；独立检查图标和文字，避免误认。
+        RECT iconScan{30, 44 + 28, 44, 64 + 28};
+        CHECK(AnyPixelDiffers(canvas, iconScan, activeRow));
+        RECT labelScan{48, 44 + 28, 60, 64 + 28};
         CHECK(AnyPixelDiffers(canvas, labelScan, activeRow));
         // 右缘 1px 分隔线；其左一位为面板底色（空白区，无分隔条热区反馈）
         CHECK(canvas.px(219, 250) == ToColorRef(pal.border));

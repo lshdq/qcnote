@@ -1,10 +1,10 @@
 // qcnote Win11 连通式 Tab 条（M1-3，A2/A3）。
 //
 // 三层结构（前两层纯函数可单测，第三层为有状态组件）：
-//   DistributeTabWidths        —— 宽度自适应算法（照旧 QML DocumentTabs 的 DEC 规格移植：
-//                                  下限 100、单 Tab 上限 max(100, W/4)、按可收缩量等比收缩、
+//   DistributeTabWidths        —— 宽度自适应算法（依旧 QML DocumentTabs 的分配策略：
+//                                  下限 72 DIP、单 Tab 上限 max(下限, W/4)、按可收缩量等比收缩、
 //                                  结果向下取整、饱和回退最小宽 + 横向滚动）
-//   ComputeTabStripGeometry    —— 几何纯函数：各 Tab 本体/文字/● 标记矩形、分隔线可见性、
+//   ComputeTabStripGeometry    —— 几何纯函数：各 Tab 本体/文字/图标/● 标记矩形、分隔线可见性、
 //                                  内容宽/溢出判定/最大滚动量（布局/命中/绘制三方共用）
 //   TabScrollButtonsNeeded     —— 滚动按钮显隐纯函数（DEC-001 前馈式）：全部 Tab 压到
 //                                  最小宽仍放不下完整 tabArea 才显示——只依赖 Tab 数与
@@ -74,10 +74,10 @@ namespace tab_metrics {
 
 constexpr int Height = 34;             // Tab 高（旧 QML DocumentTabs height，贴标题栏底）
 constexpr int Spacing = 2;             // Tab 间距（gaps = Spacing×(N−1)）
-constexpr int MinWidth = 100;          // Tab 最小宽（固定下限）
+constexpr int MinWidth = 72;           // Tab 最小宽（固定下限）
 constexpr int LeftMarginWithMark = 8;  // 有未保存 ● 标记时的左边距
 constexpr int LeftMarginPlain = 10;    // 无标记时的左边距
-constexpr int MarkToLabelSpacing = 5;  // ● 标记与标签文字的间距
+constexpr int MarkToIconSpacing = 5;   // ● 标记与文件图标的间距
 constexpr int RightPadding = 10;       // 标签文字右内边距
 constexpr int MarkPixelSize = 9;       // ● 标记字号
 constexpr int LabelPixelSize = 12;     // Tab 标签字号：12px = 9pt@96dpi（系统标准；
@@ -92,10 +92,10 @@ constexpr int SeparatorWidth = 1;      // 竖分隔线宽
 constexpr int TooltipDelayMs = 600;    // tooltip 悬停延迟（旧 QML ToolTip.delay）
 constexpr int WheelStep = 60;          // 滚轮每格滚动步长（逻辑像素）
 constexpr int DragEdgeZone = 20;       // 拖拽溢出自动滚动的条区左右边缘带宽（逻辑像素；
-                                       // 需求「约 20」：约 1/5 最小宽 Tab，光标进入即
+                                       // 需求「约 20」：光标进入即
                                        // 步进一级，停住即停——移动驱动，无定时器）
 constexpr int DragEdgeScrollStep = 60; // 边缘带内每次鼠标移动的滚动步长（逻辑像素）。
-                                       // 取滚轮 WheelStep 同量级（≈2/3 个最小宽 Tab）：
+                                       // 取滚轮 WheelStep 同量级：
                                        // 每步可感知又不跳跃
 
 constexpr double DragAnimApproachRatio = 0.45;  // 邻居让位动画每帧指数趋近比例（DEC-003）：
@@ -153,6 +153,7 @@ struct TabGeometry {
     RECT bounds{};              // Tab 本体（窗口客户区坐标，已含滚动偏移）
     RECT label{};               // 标签文字区（超宽 DT_END_ELLIPSIS 截断）
     RECT mark{};                // ● 标记区（无标记时空矩形）
+    RECT icon{};                // 文件类型图标（在文字前）
     bool hasMark = false;
     bool separatorLeft = false;  // 左缘竖分隔线可见（index>0 且本标签非活动且左邻非活动）
 };

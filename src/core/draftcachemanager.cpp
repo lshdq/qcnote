@@ -149,6 +149,7 @@ void DraftCacheManager::removeFromPending(const Document* doc) {
 
 void DraftCacheManager::removeEntryFor(const Document& doc) {
     removeFromPending(&doc);
+    m_restoredDrafts.erase(&doc); // 放弃交接不移除原缓存
     removeEntryFile(m_draftsDir, doc.uid());
 }
 
@@ -177,8 +178,34 @@ void DraftCacheManager::onDocumentClosed(Document* doc) {
     if (!doc)
         return;
     removeFromPending(doc);
+    m_restoredDrafts.erase(doc);
     if (doc->modified())
         removeEntryFile(m_draftsDir, doc->uid()); // 放弃路径：仍脏 → 删条目（真丢）
+}
+
+std::shared_ptr<const bool> DraftCacheManager::trackRestoredDraft(
+    const Document& target, std::filesystem::path source, std::string contentHash) {
+    auto retired = std::make_shared<bool>(false);
+    m_restoredDrafts.insert_or_assign(&target,
+        RestoredDraft{std::move(source), target.url(), std::move(contentHash), retired});
+    return retired;
+}
+
+void DraftCacheManager::onSavedInPlace(const Document& doc) {
+    const auto restored = m_restoredDrafts.find(&doc);
+    if (restored == m_restoredDrafts.end()) return;
+    const auto& handoff = restored->second;
+    if (handoff.originalUrl.empty() || doc.url().empty()
+        || handoff.originalUrl.lexically_normal() != doc.url().lexically_normal()
+        || handoff.contentHash.empty() || sha256Hex(doc.content()) != handoff.contentHash)
+        return;
+
+    std::error_code ec;
+    std::filesystem::remove(handoff.source, ec);
+    if (!ec) {
+        *handoff.retired = true;
+        m_restoredDrafts.erase(restored);
+    }
 }
 
 bool DraftCacheManager::flushDue(long long now) {
@@ -199,7 +226,20 @@ void DraftCacheManager::writePending() {
     for (Document* doc : m_pending) {
         if (doc && doc->modified()) {
             const long long savedAt = m_clock ? m_clock() : 0;
-            persist(m_draftsDir, entryFor(*doc, savedAt)); // 失败静默容错（DEC-005）
+            const auto entry = entryFor(*doc, savedAt);
+            if (!persist(m_draftsDir, entry)) continue; // 失败保留原延期草稿
+            const auto restored = m_restoredDrafts.find(doc);
+            if (restored != m_restoredDrafts.end()) {
+                const auto& handoff = restored->second;
+                if (!handoff.contentHash.empty() && sha256Hex(entry.content) == handoff.contentHash) {
+                    std::error_code ec;
+                    if (handoff.source != entryPath(m_draftsDir, entry.uid))
+                        std::filesystem::remove(handoff.source, ec);
+                    if (!ec) *handoff.retired = true;
+                }
+                // 若首次落盘已是后续编辑（而非恢复正文），原草稿仍是独立版本。
+                m_restoredDrafts.erase(restored);
+            }
         }
     }
     m_pending.clear();
@@ -210,7 +250,8 @@ void DraftCacheManager::writePending() {
 // ---------------------------------------------------------------------------
 
 RestoreOutcome DraftCacheManager::restore(const std::filesystem::path& draftsDir,
-                                          const SessionData& session, DiskHashQuery diskHash) {
+                                          const SessionData& session, DiskHashQuery diskHash,
+                                          const std::function<bool(const std::filesystem::path&)>& deferFile) {
     RestoreOutcome outcome;
     std::error_code ec;
     if (!std::filesystem::is_directory(draftsDir, ec))
@@ -233,7 +274,8 @@ RestoreOutcome DraftCacheManager::restore(const std::filesystem::path& draftsDir
         auto entry = readEntry(file);
         if (!entry) {
             std::error_code rmEc;
-            std::filesystem::remove(file, rmEc); // 损坏/版本不符：静默删除跳过
+            // 有延期 URL 时，这也可能是暂时不可读的原草稿，不能先删再判断归属。
+            if (!deferFile) std::filesystem::remove(file, rmEc);
             continue;
         }
         if (entry->uid.empty())
@@ -249,8 +291,9 @@ RestoreOutcome DraftCacheManager::restore(const std::filesystem::path& draftsDir
     // 草稿覆盖较新草稿——DEC-009。未命名条目各自独立，不参与去重）
     std::vector<ParsedDraft> kept;
     for (auto& candidate : parsed) {
-        if (candidate.entry.url.empty()) {
-            kept.push_back(std::move(candidate)); // 未命名：不去重
+        if (candidate.entry.url.empty() || (deferFile && deferFile(candidate.entry.url))) {
+            // 同一延期 URL 可能已有另一个标签的后续编辑，各版本留待显式决定。
+            kept.push_back(std::move(candidate));
             continue;
         }
         const std::wstring urlKey = candidate.entry.url.wstring();
@@ -274,17 +317,28 @@ RestoreOutcome DraftCacheManager::restore(const std::filesystem::path& draftsDir
     // B 层兜底路径覆盖）
     bool sessionOpenedAny = false;
     for (const auto& entry : session.documents) {
-        if (!entry.url.empty() && diskHash && diskHash(entry.url)) {
+        if (!entry.url.empty() && (!deferFile || !deferFile(entry.url))
+            && diskHash && diskHash(entry.url)) {
             sessionOpenedAny = true;
             break;
         }
     }
 
-    // 阶段三 a：url 条目先行（代开/静默应用/冲突暂存——分类前已去重，处理序
+    // 阶段三 a：只按原 URL 分类一次；未命名索引留给阶段三 b。
+    // url 条目先行（代开/静默应用/冲突暂存——分类前已去重，处理序
     // 即文件名序；文件文档先于未命名就位保证阶段三 b 按位插入的时序，DEC-002）
-    for (auto& item : kept) {
-        if (item.entry.url.empty())
+    std::vector<std::size_t> unnamedOrder;
+    std::vector<std::size_t> deferredOrder;
+    for (std::size_t i = 0; i < kept.size(); ++i) {
+        const auto& item = kept[i];
+        if (item.entry.url.empty()) {
+            unnamedOrder.push_back(i);
             continue;
+        }
+        if (deferFile && deferFile(item.entry.url)) {
+            deferredOrder.push_back(i); // 仅移交引用，不生产同步应用/冲突计划
+            continue;
+        }
         const std::optional<std::string> disk = diskHash ? diskHash(item.entry.url)
                                                          : std::nullopt;
         if (disk && *disk == item.entry.baselineHash) {
@@ -307,17 +361,17 @@ RestoreOutcome DraftCacheManager::restore(const std::filesystem::path& draftsDir
             outcome.conflicts.push_back(std::move(conflict));
         }
     }
+    // 同一 URL 先处理最新版本，但不丢弃其余版本。URL 间顺序仍由会话位置决定。
+    std::stable_sort(deferredOrder.begin(), deferredOrder.end(),
+                     [&](auto a, auto b) { return newerThan(kept[a].entry, kept[b].entry); });
+    for (const auto i : deferredOrder)
+        outcome.deferredFiles.emplace_back(kept[i].entry.url, kept[i].file);
 
     // 阶段三 b：未命名条目按会话绝对位置升序稳定插入（DEC-002/006）。
     // 会话条目编号是标签栏完整序列的绝对位置：会话恢复后文件已按编号就位，
     // 未命名升序逐个插入绝对位置，最终顺序与关闭时一致；某些文件缺失被跳过
     // 时编号整体前移，B 层 clampInsertIndex 钳制的近似维持未命名彼此相对序
     //（DEC-008）。无位置记录（草稿多于会话/旧格式/无会话）排最后、按追加处理
-    std::vector<std::size_t> unnamedOrder;
-    for (std::size_t i = 0; i < kept.size(); ++i) {
-        if (kept[i].entry.url.empty())
-            unnamedOrder.push_back(i);
-    }
     const auto sortKey = [&](std::size_t i) {
         const int recorded = recordedPosition(session, kept[i].entry.uid);
         return recorded < 0 ? std::numeric_limits<int>::max() : recorded;

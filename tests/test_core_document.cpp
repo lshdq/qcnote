@@ -224,28 +224,28 @@ TEST_CASE("Document 修改标记与基线语义", "[core][doc]") {
 TEST_CASE("DocumentManager 未命名编号", "[core][dm]") {
     DocumentManager m;
 
-    SECTION("连续新建：未命名-1/2/3") {
-        REQUIRE(m.newDocument()->displayName() == L"未命名-1");
-        REQUIRE(m.newDocument()->displayName() == L"未命名-2");
-        REQUIRE(m.newDocument()->displayName() == L"未命名-3");
+    SECTION("连续新建：new-1/2/3") {
+        REQUIRE(m.newDocument()->displayName() == L"new-1");
+        REQUIRE(m.newDocument()->displayName() == L"new-2");
+        REQUIRE(m.newDocument()->displayName() == L"new-3");
         REQUIRE(m.documentCount() == 3);
     }
     SECTION("关闭后编号不复位（单调递增）") {
         m.newDocument();
         m.newDocument();
         m.close(0);
-        REQUIRE(m.newDocument()->displayName() == L"未命名-3");
+        REQUIRE(m.newDocument()->displayName() == L"new-3");
     }
-    SECTION("跳过被占用的显示名（文件名恰为 未命名-N 的已打开文档）") {
+    SECTION("跳过被占用的显示名（文件名恰为 new-N 的已打开文档）") {
         testutil::TempDir dir(L"untitled");
-        m.newDocument(); // 未命名-1
-        // 创建名为「未命名-2」的文件并打开（displayName 占用 未命名-2）
-        const auto file = dir.file(L"未命名-2");
+        m.newDocument(); // new-1
+        // 创建名为「new-2」的文件并打开（displayName 占用 new-2）
+        const auto file = dir.file(L"new-2");
         testutil::writeBytes(file, "x");
         REQUIRE(m.openPath(file).has_value());
-        REQUIRE(m.documentAt(1)->displayName() == L"未命名-2");
-        // 下一个新建跳过 2 → 未命名-3
-        REQUIRE(m.newDocument()->displayName() == L"未命名-3");
+        REQUIRE(m.documentAt(1)->displayName() == L"new-2");
+        // 下一个新建跳过 2 → new-3
+        REQUIRE(m.newDocument()->displayName() == L"new-3");
     }
 }
 

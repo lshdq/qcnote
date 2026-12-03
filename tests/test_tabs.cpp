@@ -23,6 +23,11 @@ namespace {
 bool RectEq(RECT const& r, LONG left, LONG top, LONG right, LONG bottom) {
     return r.left == left && r.top == top && r.right == right && r.bottom == bottom;
 }
+void ScrollLastIntoView(TabStrip& tabs) {
+    const int step = Scale(tab_metrics::WheelStep, WindowDpi(nullptr));
+    const int ticks = (tabs.geometry().maxScroll + step - 1) / step;
+    for (int i = 0; i < ticks; ++i) tabs.onMouseWheel(true, WHEEL_DELTA);
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -30,7 +35,7 @@ bool RectEq(RECT const& r, LONG left, LONG top, LONG right, LONG bottom) {
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Tab 宽度分配：空间充足各取自然宽", "[tabs]") {
-    // cap = max(100, 1000/4=250)：自然宽均低于 cap，Σ+gaps=534 ≤ 1000
+    // cap = max(72, 1000/4=250)：自然宽均低于 cap，Σ+gaps=534 ≤ 1000
     const std::vector<int> w = DistributeTabWidths({200, 150, 180}, 1000, 96);
     REQUIRE(w.size() == 3);
     CHECK(w[0] == 200);
@@ -39,42 +44,35 @@ TEST_CASE("Tab 宽度分配：空间充足各取自然宽", "[tabs]") {
 }
 
 TEST_CASE("Tab 宽度分配：自然宽夹取下限与上限", "[tabs]") {
-    // 单 Tab 上限 cap = max(100, floor(W/4))：500 → 夹到 250
+    // 单 Tab 上限 cap = max(72, floor(W/4))：500 → 夹到 250
     CHECK(DistributeTabWidths({500}, 1000, 96) == std::vector<int>{250});
-    // 极窄窗口：cap 退化为下限 100
-    CHECK(DistributeTabWidths({150}, 350, 96) == std::vector<int>{100});
-    // 自然宽不足下限：抬到 100（恒有 min ≤ w_i）
-    CHECK(DistributeTabWidths({80}, 1000, 96) == std::vector<int>{100});
+    // 极窄窗口：cap 退化为下限 72
+    CHECK(DistributeTabWidths({150}, 250, 96) == std::vector<int>{72});
+    // 自然宽不足下限：抬到 72；略超过 72 的自然宽不被抬到旧下限。
+    CHECK(DistributeTabWidths({60, 80}, 1000, 96) == std::vector<int>{72, 80});
 }
 
 TEST_CASE("Tab 宽度分配：等比收缩与向下取整", "[tabs]") {
     // 等比收缩需先过 cap 关：cap = W/4，故收缩场景要求 n≥5 才可能 Σ+gaps > W。
-    // W=688（cap=172）：{172×5} 全部顶到 cap，D=868-688=180，C=5×72=360，
-    // ratio 恰为 0.5（二进制精确）；w=floor(172-36)=136 ×5，Σ+gaps=688 恰好放下
+    // W=688：{172×5} 顶到 cap，D=180，C=5×(172−72)=500；
+    // w=floor(172−180/500×100)=136，Σ+gaps=688 恰好放下。
     const std::vector<int> we = DistributeTabWidths({172, 172, 172, 172, 172}, 688, 96);
     REQUIRE(we.size() == 5);
     CHECK(we[0] == 136);
     CHECK(we[4] == 136);
     CHECK(we[0] + we[1] + we[2] + we[3] + we[4] + 4 * 2 == 688);
 
-    // 不对称可收缩量：W=688，{172,160,140,120,100} → Σ=692，D=12，C=192，
-    // ratio=12/192=1/16（二进制精确）：
-    //   w0=floor(172-4.5)=167（.5 向下取整边界）
-    //   w1=floor(160-3.75)=156
-    //   w2=floor(140-2.5)=137（.5 向下取整边界）
-    //   w3=floor(120-1.25)=118
-    //   w4=100（恰为下限，可收缩量 0）
+    // 不对称可收缩量：Σ=692，D=12，C=332，各自按 12/332 等比收缩后向下取整。
     const std::vector<int> w = DistributeTabWidths({172, 160, 140, 120, 100}, 688, 96);
     REQUIRE(w.size() == 5);
-    CHECK(w[0] == 167);
+    CHECK(w[0] == 168);
     CHECK(w[1] == 156);
     CHECK(w[2] == 137);
     CHECK(w[3] == 118);
-    CHECK(w[4] == 100);
+    CHECK(w[4] == 98);
     CHECK(w[0] + w[1] + w[2] + w[3] + w[4] + 4 * 2 <= 688);  // 向下取整保证 Σ+gaps ≤ W
 
-    // 混合取整路径（远离整数边界防浮点抖动）：W=800，{200×6} → D=410，C=600，
-    // w=floor(200-68.33)=131 ×6
+    // 混合取整路径：W=800，{200×6} → D=410，C=768，w=floor(200−68.33)=131。
     const std::vector<int> w3 = DistributeTabWidths({200, 200, 200, 200, 200, 200}, 800, 96);
     REQUIRE(w3.size() == 6);
     CHECK(w3[0] == 131);
@@ -83,27 +81,24 @@ TEST_CASE("Tab 宽度分配：等比收缩与向下取整", "[tabs]") {
 }
 
 TEST_CASE("Tab 宽度分配：收缩饱和回退最小宽", "[tabs]") {
-    // {150,150} W=150：cap 夹到 100 后 D=52 ≥ C=0 → 全部 100，横向滚动接管
-    CHECK(DistributeTabWidths({150, 150}, 150, 96) == (std::vector<int>{100, 100}));
-    // 饱和（D ≥ C）：{200×10} W=800 → D=1218 ≥ C=1000 → 全部最小宽，
-    // 溢出仍存在（1018 > 800 → 滚动接管）
-    const std::vector<int> w = DistributeTabWidths(std::vector<int>(10, 200), 800, 96);
-    REQUIRE(w.size() == 10);
-    CHECK(w[0] == 100);
-    CHECK(w[9] == 100);
+    // {150,150} W=145：cap 夹到 72 后 D=1 ≥ C=0 → 全部 72。
+    CHECK(DistributeTabWidths({150, 150}, 145, 96) == std::vector<int>{72, 72});
+    // 饱和（D ≥ C）：{200×12} W=800 → 所有项压到 72 仍有 886 px，滚动接管。
+    CHECK(DistributeTabWidths(std::vector<int>(12, 200), 800, 96) ==
+          std::vector<int>(12, 72));
 }
 
 TEST_CASE("Tab 宽度分配：DPI 换算（下限/间距随 DPI 放大）", "[tabs]") {
-    // 200%：min=200，cap=max(200, 2000/4=500)；自然宽 500 恰达上限
+    // 200%：min=144，cap=max(144, 2000/4=500)；自然宽 500 恰达上限
     CHECK(DistributeTabWidths({500}, 2000, 192) == std::vector<int>{500});
-    // 200% 饱和：{400,400} W=400（物理像素小窗）→ D=404 ≥ C=200 → 全部 200
-    CHECK(DistributeTabWidths({400, 400}, 400, 192) == (std::vector<int>{200, 200}));
+    // 200% 饱和：2×144 + 4 = 292 > 291 → 全部 144。
+    CHECK(DistributeTabWidths({400, 400}, 291, 192) == std::vector<int>{144, 144});
 }
 
 TEST_CASE("Tab 宽度分配：空表与零宽窗口边界", "[tabs]") {
     CHECK(DistributeTabWidths({}, 800, 96).empty());
-    // W=0：cap=100（下限），Σ>0 → D≥C（C=0）→ 全部下限
-    CHECK(DistributeTabWidths({100}, 0, 96) == std::vector<int>{100});
+    // W=0 时仍保留 72 DIP。
+    CHECK(DistributeTabWidths({100}, 0, 96) == std::vector<int>{72});
 }
 
 // ---------------------------------------------------------------------------
@@ -172,15 +167,17 @@ TEST_CASE("Tab 条几何：● 标记与文本区（装饰宽单点定义）", "
     const auto items = Fixture3();
     const TabStripGeometry g =
         ComputeTabStripGeometry(items, 0, {120, 100, 140}, 10, kArea, 96, 0);
-    // tab0（modified）：● 区 = 左边距 8 + 实测标记宽 10；文本区左界 = 8+10+间距 5
+    // tab0：● 后是 5px 间距、14px 图标、4px 间距，再开始画文字。
     CHECK(g.tabs[0].hasMark);
     CHECK(RectEq(g.tabs[0].mark, 56, 6, 66, 40));
-    CHECK(g.tabs[0].label.left == 71);
+    CHECK(RectEq(g.tabs[0].icon, 71, 16, 85, 30));
+    CHECK(g.tabs[0].label.left == 89);
     CHECK(g.tabs[0].label.right == 158);  // 168 - 右内边距 10
-    // tab1（无标记）：空标记区；文本区左界 = 纯左边距 10
+    // tab1（无标记）：左边距 10px 后直接画图标。
     CHECK_FALSE(g.tabs[1].hasMark);
     CHECK(g.tabs[1].mark.left == g.tabs[1].mark.right);
-    CHECK(g.tabs[1].label.left == 180);
+    CHECK(RectEq(g.tabs[1].icon, 180, 16, 194, 30));
+    CHECK(g.tabs[1].label.left == 198);
     CHECK(g.tabs[1].label.right == 260);
 }
 
@@ -694,6 +691,7 @@ TEST_CASE("TabStrip 拖拽：Esc 取消（数据恒不变）且不回调", "[tab
     tabs.addTab({L"A.txt", false});
     tabs.addTab({L"B.txt", false});
     tabs.addTab({L"C.txt", false});
+    ScrollLastIntoView(tabs); // 72 DIP 改变按钮覆盖区，先把 C 本体滚入可视区。
     TabStripGeometry g = tabs.geometry();
     REQUIRE(g.tabs.size() == 3);
     const int w = g.tabs[1].bounds.right - g.tabs[1].bounds.left;
@@ -703,22 +701,12 @@ TEST_CASE("TabStrip 拖拽：Esc 取消（数据恒不变）且不回调", "[tab
     const auto midOf = [&g](int i) {
         return (g.tabs[i].bounds.left + g.tabs[i].bounds.right) / 2;
     };
-    // 拖末位 C 向左（等宽夹具）。滚动按钮显示后视图右缘 = full.right − 2×按钮宽
-    // （无窗口窄条为 0）：回 0 后 pos1 中点越出钳制上限、且末位 C 被推到 maxScroll
-    // 才完整可见——故激活后只回退两格（WheelStep×2），让 pos0/pos1 中点落入可视
-    // 钳制区间再跨线；越阈值首move取 pos1 中点右侧、右边缘带（[view.right−zone,
-    // view.right)）之外
+    // 拖末位 C 向左。按下激活可能滚动；按压后的压缩流几何为中点判定基准。
+    REQUIRE(tabs.hitTab(press) == 2);
     tabs.onLButtonDown(press);
     CHECK(tabs.activeIndex() == 2);
-    // down 即激活触发 scrollIntoView(2)：滚动被推至 maxScroll——回退两格后重查
-    // 几何作为后续判定基准（midOf 按引用捕获自动生效）
-    const int step = Scale(tab_metrics::WheelStep, WindowDpi(nullptr));
-    tabs.onMouseWheel(true, -WHEEL_DELTA);
-    tabs.onMouseWheel(true, -WHEEL_DELTA);
     g = tabs.geometry();
     REQUIRE(g.tabs.size() == 3);
-    REQUIRE(tabs.scrollOffset() == g.maxScroll - 2 * step);
-    REQUIRE(tabs.scrollOffset() > 0);
     tabs.onMouseMove({midOf(1) + 4, press.y});  // 越阈值进入拖拽，未过 pos1 中点
     REQUIRE(tabs.dragging());
     CHECK(tabs.dragInsertIndex() == 2);             // 进入态：同槽位
@@ -730,10 +718,7 @@ TEST_CASE("TabStrip 拖拽：Esc 取消（数据恒不变）且不回调", "[tab
     CHECK(tabs.item(1).displayName == L"B.txt");
     CHECK(tabs.item(2).displayName == L"C.txt");
     CHECK(tabs.activeIndex() == 2);  // active 不漂移（视觉偏移式的顺带收益）
-    // 越过 pos0 中点 → 插入槽位 0（视觉序 [·C,A,B]）。该坐标越出视图钳制下限被
-    // 夹到 view.left，恰落入左边缘带触发一次回滚步进——bounds 平移后 pos0 中点
-    // 落回可视区间，光标（已夹到 view.left）越过它 → 插入槽位 0（视图收窄后
-    // 跨线窗口不足以同时容纳两个中点，末步借边缘带回滚完成第二次跨线）
+    // 跨 pos0 中点（视图左缘自动回滚），验证 Esc 前已经发生多次视觉换槽。
     tabs.onMouseMove({midOf(0) - w / 8, press.y});
     CHECK(tabs.dragInsertIndex() == 0);
     CHECK(tabs.activeIndex() == 2);
@@ -863,22 +848,25 @@ TEST_CASE("TabStrip 拖拽：跟随钳制矩阵（条区极左/条外捕获坐�
     tabs.addTab({L"A.txt", false});
     tabs.addTab({L"B.txt", false});
     tabs.addTab({L"C.txt", false});
+    ScrollLastIntoView(tabs);
     TabStripGeometry g = tabs.geometry();
     REQUIRE(g.tabs.size() == 3);
     const int w = g.tabs[2].bounds.right - g.tabs[2].bounds.left;
     REQUIRE(w > 0);
     const POINT press{g.tabs[2].bounds.left + w / 2,
                       (g.tabs[0].bounds.top + g.tabs[0].bounds.bottom) / 2};
+    REQUIRE(tabs.hitTab(press) == 2);
     tabs.onLButtonDown(press);  // down 即激活（scrollIntoView 推滚至 maxScroll）
-    CHECK(tabs.activeIndex() == 2);
-    for (int i = 0; i < 10; ++i) {
-        tabs.onMouseWheel(true, -WHEEL_DELTA);  // 滚回 0 再重查几何（对齐 Esc 用例）
-    }
+    REQUIRE(tabs.activeIndex() == 2);
+    g = tabs.geometry();
+    // 先越阈值抓住可见 C，再用左缘自动回滚。起拖前不改变滚动，
+    // 否则按下坐标与被抓槽的相对位置改变，无法验证左缘钳制。
+    tabs.onMouseMove({(g.area.left + g.area.right) / 2, press.y - Scale(20, WindowDpi(nullptr))});
+    REQUIRE(tabs.dragging());
+    for (int i = 0; i < 10 && tabs.scrollOffset() > 0; ++i)
+        tabs.onMouseMove({g.area.left - 500, press.y});
     REQUIRE(tabs.scrollOffset() == 0);
     g = tabs.geometry();
-    // 进入拖拽：move 至条中心（条区中部恒避开左右边缘带；位移远超阈值）
-    tabs.onMouseMove({(g.area.left + g.area.right) / 2, press.y});
-    REQUIRE(tabs.dragging());
 
     // 条区极左（含条外捕获坐标 x≪area.left）：x 钳到 area.left，视觉左缘贴条
     // 左缘；左带步进被 clamp(0) 抵消（scrollOffset 已 0）——无滚动副作用
@@ -900,8 +888,8 @@ TEST_CASE("TabStrip 拖拽：跟随钳制矩阵（条区极左/条外捕获坐�
     // bounds 平移，视觉右缘仍钳在 area.right−w（maxLeft）
     const int step = Scale(tab_metrics::DragEdgeScrollStep, WindowDpi(nullptr));
     tabs.onMouseMove({g.area.right + 500, press.y});
-    CHECK(tabs.scrollOffset() == step);
     const TabStripGeometry g2 = tabs.geometry();
+    CHECK(tabs.scrollOffset() == std::min(step, g2.maxScroll));
     const int w2 = g2.tabs[2].bounds.right - g2.tabs[2].bounds.left;
     CHECK(tabs.dragVisualOffsets()[2] ==
           (static_cast<int>(g2.area.right) - w2) - static_cast<int>(g2.tabs[2].bounds.left));
@@ -924,10 +912,7 @@ TEST_CASE("TabStrip 拖拽：陈旧按下不影响键盘导航与再次按下", 
     tabs.addTab({L"C.txt", false});
     TabStripGeometry g = tabs.geometry();
     REQUIRE(g.tabs.size() == 3);
-    const int w = g.tabs[1].bounds.right - g.tabs[1].bounds.left;
-    // 滚动按钮显示后视图右缘 = full.right − 2×按钮宽（无窗口窄条为 0）：tab1 中心
-    // 落在 ‹ 按钮矩形下（该部分被视图裁剪不可见，按钮命中优先）——按下点取 tab1
-    // 可见部分（left+10），「激活后留陈旧按下记录」语义不变
+    // 按下点取 tab1 可见部分，「激活后留陈旧按下记录」语义不变。
     const POINT press{g.tabs[1].bounds.left + 10,
                       (g.tabs[0].bounds.top + g.tabs[0].bounds.bottom) / 2};
     // 只 down 无 up（既有 selftest 场景 2 的序列）：激活 B，留下陈旧按下记录
@@ -940,9 +925,11 @@ TEST_CASE("TabStrip 拖拽：陈旧按下不影响键盘导航与再次按下", 
     CHECK(tabs.onKeyDown(VK_RETURN, false));
     CHECK(tabs.activeIndex() == 0);
     // 再次 down + 超阈值移动：从新按下点进入拖拽（陈旧记录被覆盖）
+    ScrollLastIntoView(tabs);
     g = tabs.geometry();
     const int w2 = g.tabs[2].bounds.right - g.tabs[2].bounds.left;
     const POINT press2{g.tabs[2].bounds.left + w2 / 2, press.y};
+    REQUIRE(tabs.hitTab(press2) == 2);
     tabs.onLButtonDown(press2);
     CHECK(tabs.activeIndex() == 2);
     tabs.onMouseMove({press2.x + w2, press2.y});
@@ -971,7 +958,7 @@ TEST_CASE("TabStrip 拖拽：陈旧按下不影响键盘导航与再次按下", 
 // ---------------------------------------------------------------------------
 
 namespace {
-// 溢出夹具：3 Tab 在无窗口窄条恒饱和（3×100+2×2=304 > 188）→ 滚动按钮显示
+// 溢出夹具：3 Tab 在无窗口窄条恒饱和 → 滚动按钮显示
 void FillScrollFixture(TabStrip& tabs) {
     tabs.addTab({L"A.txt", false});
     tabs.addTab({L"B.txt", false});
@@ -985,18 +972,18 @@ POINT ScrollCenter(const RECT& r) {
 // TC-001：显隐判定纯函数（96 DPI 基准 + 与自然宽取值无关 + 边界/防御）
 TEST_CASE("Tab 滚动按钮显隐：饱和判定纯函数（TC-001）", "[tabs]") {
     const std::vector<int> w3(3, 50);  // 自然宽取值不参与判定（口径 = 压到最小宽）
-    // 3 Tab 需 3×100 + 2×2 = 304：303 溢出 / 304 恰好放下（false）/ 更窄溢出
-    CHECK(TabScrollButtonsNeeded(w3, 303, 96));
-    CHECK_FALSE(TabScrollButtonsNeeded(w3, 304, 96));
-    CHECK_FALSE(TabScrollButtonsNeeded(w3, 305, 96));
+    // 3 Tab 需 3×72 + 2×2 = 220。
+    CHECK(TabScrollButtonsNeeded(w3, 219, 96));
+    CHECK_FALSE(TabScrollButtonsNeeded(w3, 220, 96));
+    CHECK_FALSE(TabScrollButtonsNeeded(w3, 221, 96));
     CHECK(TabScrollButtonsNeeded(w3, 100, 96));
     CHECK_FALSE(TabScrollButtonsNeeded({}, 8000, 96));  // 空表恒 false
-    // 单 Tab：100 恰好放下 / 99 放不下
-    CHECK_FALSE(TabScrollButtonsNeeded({120}, 100, 96));
-    CHECK(TabScrollButtonsNeeded({120}, 99, 96));
+    // 单 Tab：72 恰好放下 / 71 放不下
+    CHECK_FALSE(TabScrollButtonsNeeded({120}, 72, 96));
+    CHECK(TabScrollButtonsNeeded({120}, 71, 96));
     // 与自然宽取值无关：极大/极小自然宽同一判定
-    CHECK(TabScrollButtonsNeeded(std::vector<int>(3, 5000), 303, 96));
-    CHECK_FALSE(TabScrollButtonsNeeded(std::vector<int>(3, 1), 304, 96));
+    CHECK(TabScrollButtonsNeeded(std::vector<int>(3, 5000), 219, 96));
+    CHECK_FALSE(TabScrollButtonsNeeded(std::vector<int>(3, 1), 220, 96));
     // 零宽/负宽区域防御
     CHECK(TabScrollButtonsNeeded(w3, 0, 96));
     CHECK(TabScrollButtonsNeeded(w3, -5, 96));
@@ -1365,12 +1352,12 @@ TEST_CASE("TabStrip 滚动按钮：悬停进入与离开（TC-013）", "[tabs]")
 TEST_CASE("Tab 滚动按钮：200% DPI 纯函数换算（TC-014）", "[tabs]") {
     constexpr UINT dpi200 = 192;
     const std::vector<int> w3(3, 100);
-    // 3×Scale(100)+2×Scale(2) = 608：700 放得下 / 608 恰好 / 607 放不下（按 Scale 换算）
+    // 3×144 + 2×4 = 440：700 放得下 / 440 恰好 / 439 放不下。
     CHECK_FALSE(TabScrollButtonsNeeded(w3, 700, dpi200));
-    CHECK_FALSE(TabScrollButtonsNeeded(w3, 608, dpi200));
-    CHECK(TabScrollButtonsNeeded(w3, 607, dpi200));
-    CHECK(TabScrollButtonsNeeded(std::vector<int>(4, 100), 608, dpi200));  // 4×200+3×4=812
-    CHECK_FALSE(TabScrollButtonsNeeded({}, 609, dpi200));
+    CHECK_FALSE(TabScrollButtonsNeeded(w3, 440, dpi200));
+    CHECK(TabScrollButtonsNeeded(w3, 439, dpi200));
+    CHECK(TabScrollButtonsNeeded(std::vector<int>(4, 100), 440, dpi200));  // 4×144+3×4=588
+    CHECK_FALSE(TabScrollButtonsNeeded({}, 441, dpi200));
     // token 随 DPI 放大一倍（按钮宽/步进的几何一致性基础）
     CHECK(Scale(tab_metrics::ScrollButtonWidth, dpi200) ==
           2 * Scale(tab_metrics::ScrollButtonWidth, 96));

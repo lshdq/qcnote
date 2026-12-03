@@ -47,6 +47,7 @@ struct SessionDocumentEntry {
     ///（旧会话无键零影响）
     std::optional<std::string> language;
     int position = 0;                             ///< 标签栏绝对位置（0 基，读自编号-1）
+    bool fromDocumentList = false;                ///< 缺失键为 false，旧路径不变
 
     bool operator==(const SessionDocumentEntry&) const = default;
 };

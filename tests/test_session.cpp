@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -95,6 +96,202 @@ bool fileExists(const std::filesystem::path& p) {
 RECT rect(LONG l, LONG t, LONG r, LONG b) { return RECT{l, t, r, b}; }
 
 } // namespace
+
+TEST_CASE("清单来源可选会话键：旧页仍走 probe，导入页与其草稿延期且不丢",
+          "[session][documentlist]") {
+    testutil::TempDir tmp(L"session-list-origin");
+    const auto old = tmp.file(L"ordinary.txt");
+    const auto imported = tmp.file(L"imported.txt");
+    const auto draftDir = tmp.file(L"drafts");
+    SessionData data;
+    data.documents = {urlEntry(old, 0), urlEntry(imported, 1, 3, TextEncoding::Utf8)};
+    data.documents[1].fromDocumentList = true;
+    data.activeUrl = imported;
+    const auto ini = tmp.file(L"qcnote.ini");
+    REQUIRE(SessionManager::persistNow(ini, data));
+    const auto raw = IniFile::read(ini);
+    REQUIRE(raw.has_value());
+    CHECK_FALSE(raw->value("documents", "1/fromDocumentList").has_value());
+    CHECK(raw->value("documents", "2/fromDocumentList") == "true");
+
+    std::vector<std::filesystem::path> probed;
+    const auto parsed = SessionManager::parseSession(ini, [&](const auto& path) {
+        probed.push_back(path); return true;
+    });
+    REQUIRE(parsed.documents.size() == 2);
+    CHECK(probed == std::vector<std::filesystem::path>{old});
+    CHECK_FALSE(parsed.documents[0].fromDocumentList);
+    CHECK(parsed.documents[1].fromDocumentList);
+    CHECK(parsed.activeUrl == imported);
+    CHECK(parsed.documents[1].cursor == 3);
+    REQUIRE(DraftCacheManager::persist(draftDir,
+        makeEntry("legacy", old, L"ordinary.txt", "ordinary changed", 2, 100, "old-hash")));
+    REQUIRE(DraftCacheManager::persist(draftDir,
+        makeEntry("defer", imported, L"imported.txt", "still pending", 3, 110, "imported-hash")));
+    probed.clear();
+    const auto result = DraftCacheManager::restore(draftDir, parsed, [&](const auto& path) {
+        probed.push_back(path);
+        return std::optional<std::string>{"old-hash"};
+    }, [&](const auto& path) { return path == imported; });
+    REQUIRE_FALSE(probed.empty());
+    for (const auto& path : probed)
+        CHECK(path == old);
+    CHECK(result.restored.size() == 1);
+    REQUIRE_FALSE(result.restored.empty());
+    CHECK(result.restored[0].entry.url == old);
+    for (const auto& restored : result.restored)
+        CHECK(restored.target != DraftRestorePlan::Target::NewUntitled);
+    CHECK(result.conflicts.empty());
+    REQUIRE(result.deferredFiles.size() == 1);
+    CHECK(result.deferredFiles[0].first == imported);
+    const auto pending = DraftCacheManager::readEntry(result.deferredFiles[0].second);
+    REQUIRE(pending.has_value());
+    CHECK(pending->content == "still pending");
+}
+
+TEST_CASE("延期草稿只有同正文成功迁移才清理源文件", "[session][documentlist][handoff]") {
+    testutil::TempDir tmp(L"draft-handoff");
+    const auto draftDir = tmp.file(L"drafts");
+    const auto url = tmp.file(L"b.txt");
+    constexpr auto baseline = "disk baseline";
+    constexpr auto oldContent = "old edit B";
+    const auto old = makeEntry("old-b", url, L"b.txt", oldContent, 1, 100, sha256Hex(baseline));
+    REQUIRE(DraftCacheManager::persist(draftDir, old));
+    const auto source = DraftCacheManager::entryPath(draftDir, old.uid);
+
+    auto targetDir = draftDir;
+    std::string firstContent = oldContent;
+    bool writeFails = false;
+    SECTION("目标成功落下同一份正文，才移除旧 UID") {}
+    SECTION("目标第一次写入已经是更晚的一份编辑，保有两个版本") {
+        firstContent = "old edit B and later C";
+    }
+    SECTION("目标落盘失败，不移除源草稿") {
+        writeFails = true;
+        targetDir = tmp.file(L"not-a-directory");
+        testutil::writeBytes(targetDir, "deliberate write obstacle");
+    }
+    Document doc(L"");
+    doc.applyLoadedState(url, baseline, LineEnding::Lf, TextEncoding::Utf8, false);
+    DraftCacheManager manager(targetDir, [] { return 200LL; });
+    const auto retired = manager.trackRestoredDraft(doc, source, sha256Hex(oldContent));
+    doc.setContent(firstContent);
+    manager.onContentChanged(&doc, 100);
+    const auto target = DraftCacheManager::entryPath(targetDir, doc.uid());
+    CHECK_FALSE(*retired);
+    CHECK(std::filesystem::exists(source));
+    CHECK_FALSE(std::filesystem::exists(target));
+
+    manager.flushNow();
+    const auto saved = DraftCacheManager::readEntry(target);
+    if (writeFails) {
+        CHECK_FALSE(saved.has_value());
+    } else {
+        REQUIRE(saved.has_value());
+        CHECK(saved->url == url);
+        CHECK(saved->content == firstContent);
+    }
+    const bool exactTransfer = !writeFails && firstContent == oldContent;
+    CHECK(*retired == exactTransfer);
+    const auto retained = DraftCacheManager::readEntry(source);
+    CHECK(retained.has_value() == !exactTransfer);
+    if (retained) {
+        CHECK(retained->url == url);
+        CHECK(retained->content == oldContent);
+    }
+}
+
+TEST_CASE("原位保存完成草稿交接；失败、不同正文及另存不清源",
+          "[session][documentlist][handoff]") {
+    testutil::TempDir tmp(L"draft-save-handoff");
+    const auto original = tmp.file(L"original.txt");
+    const auto alternate = tmp.file(L"save-as.txt");
+    const auto drafts = tmp.file(L"drafts");
+    constexpr auto baseline = "baseline";
+    constexpr auto b = "recovered B";
+    constexpr auto c = "later edit C";
+    testutil::writeBytes(original, baseline);
+    const auto old = makeEntry("old-b", original, L"original.txt", b, 1, 100, sha256Hex(baseline));
+    REQUIRE(DraftCacheManager::persist(drafts, old));
+    const auto source = DraftCacheManager::entryPath(drafts, old.uid);
+    DocumentManager docs;
+    auto opened = docs.openPath(original);
+    REQUIRE(opened.has_value());
+    auto* doc = *opened;
+    DraftCacheManager cache(drafts);
+    int notifications = 0;
+    bool observedWhileDirty = false;
+    docs.documentSavedInPlace.subscribe([&](const Document& saved) {
+        ++notifications;
+        observedWhileDirty = saved.modified() && testutil::readBytes(saved.url()) == saved.content();
+        cache.onSavedInPlace(saved);
+    });
+    docs.documentModifiedChanged.subscribe([&](Document* changed) {
+        if (!changed->modified()) cache.onModifiedCleared(changed);
+    });
+    const auto retired = cache.trackRestoredDraft(*doc, source, sha256Hex(b));
+    doc->setContent(b);
+    cache.onContentChanged(doc, 100);
+    REQUIRE(doc->modified());
+    REQUIRE(std::filesystem::exists(source));
+    CHECK_FALSE(*retired);
+
+    SECTION("原路径写入同正文，在清脏回调前完成交接") {
+        REQUIRE(docs.save(doc).has_value());
+        CHECK(notifications == 1);
+        CHECK(observedWhileDirty);
+        CHECK_FALSE(doc->modified());
+        CHECK(testutil::readBytes(original) == b);
+        CHECK(*retired);
+        CHECK_FALSE(std::filesystem::exists(source));
+    }
+    SECTION("原路径保存其他正文，旧 B 仍可取回") {
+        doc->setContent(c);
+        cache.onContentChanged(doc, 110);
+        REQUIRE(docs.save(doc).has_value());
+        CHECK(notifications == 1);
+        CHECK(observedWhileDirty);
+        CHECK_FALSE(doc->modified());
+        CHECK(testutil::readBytes(original) == c);
+        CHECK_FALSE(*retired);
+        const auto retained = DraftCacheManager::readEntry(source);
+        REQUIRE(retained.has_value());
+        CHECK(retained->content == b);
+    }
+    SECTION("文件拒绝共享删除，真实原位写失败") {
+        const HANDLE file = CreateFileW(original.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(file != INVALID_HANDLE_VALUE);
+        std::unique_ptr<void, decltype(&CloseHandle)> held(file, &CloseHandle);
+        CHECK_FALSE(docs.save(doc).has_value());
+        held.reset();
+        CHECK(notifications == 0);
+        CHECK(doc->modified());
+        CHECK(testutil::readBytes(original) == baseline);
+        CHECK_FALSE(*retired);
+        const auto retained = DraftCacheManager::readEntry(source);
+        REQUIRE(retained.has_value());
+        CHECK(retained->content == b);
+    }
+    SECTION("另存后的同正文保存也不能代表原磁盘文件") {
+        const auto result = docs.saveAs(doc, alternate);
+        REQUIRE(result.written);
+        CHECK_FALSE(result.error.has_value());
+        CHECK(notifications == 0);
+        CHECK_FALSE(doc->modified());
+        CHECK(doc->url() == alternate);
+        CHECK(testutil::readBytes(original) == baseline);
+        CHECK(testutil::readBytes(alternate) == b);
+        doc->setContent("temporary extra edit");
+        doc->setContent(b);
+        REQUIRE(docs.save(doc).has_value());
+        CHECK_FALSE(*retired);
+        const auto retained = DraftCacheManager::readEntry(source);
+        REQUIRE(retained.has_value());
+        CHECK(retained->url == original);
+        CHECK(retained->content == b);
+    }
+}
 
 // ===========================================================================
 // INI 基建
@@ -360,7 +557,7 @@ TEST_CASE("TC-U18：会话序列化往返（uid 位置/编码键/active 互斥�
                 .empty());
     mgr.documentAt(0)->setCursorPosition(7);
     mgr.documentAt(1)->setEncoding(TextEncoding::Gbk); // 编码一律写（含 gbk）
-    Document* untitled = mgr.newDocument();            // 未命名-1，激活
+    Document* untitled = mgr.newDocument();            // new-1，激活
     REQUIRE(untitled->url().empty());
 
     const SessionData data = SessionManager::buildSessionData(mgr);
@@ -1242,18 +1439,18 @@ TEST_CASE("TC-U27：restoreUntitledDraft 未命名带位置插入（M4-B 新增�
     // 场景 2：同名冲突（未命名-1 已在列）→ 编号器递增生成新名
     Document* u2 = mgr.restoreUntitledDraft(L"未命名-1", -1); // -1 追加尾部
     REQUIRE(u2 != u1);
-    REQUIRE(u2->displayName() == L"未命名-2");
+    REQUIRE(u2->displayName() == L"new-1"); // 旧记录名不推进新编号器。
 
     // 场景 3：记录名推进编号器——后续 newDocument 跳过占用号
-    Document* u5 = mgr.restoreUntitledDraft(L"未命名-5", 99); // 越界位置钳制追加
-    REQUIRE(u5->displayName() == L"未命名-5");
+    Document* u5 = mgr.restoreUntitledDraft(L"new-5", 99); // 越界位置钳制追加
+    REQUIRE(u5->displayName() == L"new-5");
     REQUIRE(mgr.documentCount() == 5); // [a, u1, b, u2, u5]（99 钳到 4）
     Document* u6 = mgr.newDocument();  // 编号器已到 5 → 下一个 6
-    REQUIRE(u6->displayName() == L"未命名-6");
+    REQUIRE(u6->displayName() == L"new-6");
 
     // 场景 4：空名按编号器生成；非编号名（另存为冲突回退名）原样沿用
     Document* u7 = mgr.restoreUntitledDraft(L"", -1);
-    REQUIRE(u7->displayName() == L"未命名-7");
+    REQUIRE(u7->displayName() == L"new-7");
     Document* u8 = mgr.restoreUntitledDraft(L"我的笔记", 0);
     REQUIRE(u8->displayName() == L"我的笔记");
     REQUIRE(mgr.documentAt(0) == u8);
