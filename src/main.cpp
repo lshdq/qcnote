@@ -52,7 +52,8 @@
 //   ui/menu     —— 自绘弹出菜单框架；ui/mainmenu 主菜单内容
 //   ui/toolbar  —— 工具栏（新建/打开/保存/自动换行，E3 + F2）
 //   ui/statusbar—— 状态栏（行列/字符数/编码/换行/路径，E3）
-//   ui/dialog   —— 基础模态对话框基座（E4：居中/拖动把手/边界约束）
+//   ui/dialog   —— 基础对话框基座（E4：居中/拖动把手/边界约束；模态确认框
+//                  showModal + 非模态提示 show）
 //   editor/…    —— Scintilla 编辑器组件（每文档一实例；内容增量同步）
 //   core/…      —— 纯逻辑文档系统（M2-A，只读使用）
 //   main.cpp    —— 窗口过程与组装层：事件接线、命令路由、快捷键（消息循环拦截）、
@@ -65,8 +66,10 @@
 // 焦点时 Ctrl+N/O/S/W、Ctrl+Shift+S、Ctrl+Tab/Shift+Tab 仍生效；Ctrl+F/H 打开
 // 查找替换对话框、F3/Shift+F3 关闭态跳转（B5）。多光标触发键（Ctrl+D、
 // Ctrl+Alt+方向等）在 Scintilla 子类化层拦截（editor/multicursorcontroller）。
-// 菜单/对话框/文件对话框打开期间各自运行模态消息循环，主循环不泵消息——
-// 快捷键天然屏蔽。
+// 菜单 tracking/模态确认框/系统文件对话框打开期间各自运行模态消息循环，主循环
+// 不泵消息——快捷键天然屏蔽；非模态工具对话框（查找/字体/编号）与提示框打开
+// 期间主循环照常泵消息，键盘按焦点归属（A6）：焦点在对话框内时全局快捷键
+// 不处理、交由对话框自身，焦点在主窗口时一切照常。
 //
 // M3 接入：查找替换对话框（Ctrl+F/H 实装）；M4 接入：关闭三选确认/草稿/会话；
 // M5：单实例/shell；M6：深色主题；外部文件改动检测（timer 7 轮询 + 决策编排）。
@@ -117,6 +120,7 @@
 #include "editor/multicursorcontroller.h"
 #include "editor/scintillaedit.h"
 #include "editor/searchcontroller.h"
+#include "editor/selectionhighlighter.h"
 #include "platform/explorer.h"
 #include "platform/shellintegration.h"
 #include "platform/singleinstance.h"
@@ -213,16 +217,17 @@ ui::DocListPanel g_docList;         // 文档列表面板（左侧常驻列表�
 ui::WelcomePage g_welcome;          // 欢迎页（无文档时显示，A5）
 ui::Toolbar g_toolbar;              // 工具栏（E3）
 ui::StatusBar g_statusBar;          // 状态栏（E3）
-ui::DialogHost g_dialogHost;        // 基础对话框（E4 基座）
-ui::SearchDialog g_searchDialog;    // 查找替换对话框（B5，M3-B）
-ui::NumberingDialog g_numberingDialog;  // 插入编号对话框（DEC-009：全局实例，
-                                        // 与 g_searchDialog 同语义接入 UiLocked，模态
-                                        // 期间单实例转发推迟、活动编辑器不被切换/销毁）
-ui::FontDialog g_fontDialog;  // 字体对话框（编辑区字体设置；与 g_numberingDialog
-                              // 同语义全局实例——模态期间接入 UiLocked，转发推迟）
+ui::DialogHost g_dialogHost;        // 模态确认框宿主（决策类确认框；E4 基座）
+ui::DialogHost g_noticeHost;        // 非模态提示框宿主（错误/结果提示；A1：独立实例，
+                                    // 与 g_dialogHost 不混用；不计入 UiLocked，入队依次显示）
+ui::SearchDialog g_searchDialog;    // 查找替换对话框（B5，M3-B；非模态）
+ui::NumberingDialog g_numberingDialog;  // 插入编号对话框（DEC-009：全局实例，非模态；
+                                        // 确定时按当时活动编辑器重新校验多光标，A2）
+ui::FontDialog g_fontDialog;  // 字体对话框（编辑区字体设置；非模态，结果经回调交付）
 editor::EditorHost g_editors;       // Scintilla 编辑器（每文档一实例）
 editor::MultiCursorHost g_multiCursor;      // 多光标交互映射（B4，M3-B）
 editor::SearchController g_searchCtl;       // 查找控制器（B5，M3-B）
+editor::SelectionHighlighter g_selectionHighlighter;  // 选区同文高亮（需求-选区相同文本高亮）
 core::DocumentManager g_docManager; // 全局唯一文档管理器（M2-A）
 HWND g_mainWindow = nullptr;
 // 窗口标题同值短路缓存（F1）：RefreshWindowTitle 位于选区拖拽的逐帧采样路径
@@ -519,12 +524,29 @@ int IndexOfDocument(core::Document* doc) {
 }
 
 bool UiLocked() {
-    // 查找对话框打开同属模态锁定（C4：模态期间拒绝 WM_CLOSE）；
-    // 菜单 tracking（模态弹出中）同锁：WM_CLOSE 拒绝 + 转发消化走 200ms
-    // 重试路径推迟（kMsgDrainForwardedPaths 的 UiLocked 分支为重试非丢弃）
-    return g_dialogHost.active() || g_fileDialogOpen || g_searchDialog.active() ||
-           g_numberingDialog.active() || g_fontDialog.active() ||  // 字体对话框同属模态锁定
-           g_menuHost.tracking();
+    // 仅模态确认框（g_dialogHost）、系统文件对话框与菜单 tracking 锁窗（C4：
+    // 模态期间拒绝 WM_CLOSE）；菜单 tracking（模态弹出中）同锁：WM_CLOSE 拒绝 +
+    // 转发消化走 200ms 重试路径推迟（kMsgDrainForwardedPaths 的 UiLocked 分支为
+    // 重试非丢弃）。非模态工具对话框（查找/字体/编号）与提示框（g_noticeHost）
+    // 不计入：打开期间主窗口保持可用，WM_CLOSE 可直接退出（草稿/会话照常落盘），
+    // 文件监测/转发不再暂停（需求-弹窗非模态化 U1）
+    return g_dialogHost.active() || g_fileDialogOpen || g_menuHost.tracking();
+}
+
+// A6/A6b 键盘归属：焦点位于非模态**工具**对话框（查找/字体/编号，或其子窗口）
+// 时，主循环的全局快捷键不处理，交由对话框自身（F3 由查找对话框转发跳转，
+// 避免与 EDIT 子类双触发）；焦点在主窗口时一切照常。提示框（g_noticeHost）
+// 不计入（A6b：通知不应吞快捷键——提示显示时 Ctrl+S/N/O/Tab、F3 照常）；
+// Ctrl+F / Ctrl+H 也不受本判定约束（HandleGlobalShortcut 先行处理，A6b）。
+// 以 GetAncestor(GA_ROOT) 判定焦点窗口所属顶层窗口（EDIT/组合框内嵌编辑框
+// 均为对话框子窗口）
+bool FocusInNonModalDialog() {
+    HWND focus = GetFocus();
+    if (!focus) return false;
+    HWND root = GetAncestor(focus, GA_ROOT);
+    if (!root || root == g_mainWindow) return false;
+    return root == g_searchDialog.hwnd() || root == g_fontDialog.hwnd() ||
+           root == g_numberingDialog.hwnd();
 }
 
 // 窗口标题：「文档名 *" - qcnote」（旧 QML title 绑定同构；无文档 "qcnote"）
@@ -599,6 +621,13 @@ void ApplyThemeToWindowTree() {
     g_toolbar.onThemeChanged();
     g_statusBar.onThemeChanged();
     g_docList.onThemeChanged();
+    // 3b) 已打开的应用内弹窗同步换肤（DWM 沉浸式暗色 + EDIT/组合框视觉类 +
+    //     画刷重建 + 整窗重绘；非模态对话框打开期间切主题即时生效）
+    if (g_dialogHost.active()) g_dialogHost.onThemeChanged();
+    if (g_noticeHost.active()) g_noticeHost.onThemeChanged();
+    if (g_searchDialog.active()) g_searchDialog.onThemeChanged();
+    if (g_numberingDialog.active()) g_numberingDialog.onThemeChanged();
+    if (g_fontDialog.active()) g_fontDialog.onThemeChanged();
     // 4) 整窗重绘：客户区全量（自绘控件全部经 CurrentPalette 取新值）+ 非客户
     //    区（FRAMECHANGED 触发 NC 重算）+ 同步更新（缩小中间态窗口）
     SetWindowPos(g_mainWindow, nullptr, 0, 0, 0, 0,
@@ -696,6 +725,10 @@ void RefreshAllAfterActiveChanged() {
     g_editors.setActiveDocument(g_docManager.activeDocument());
     // B5：活动文档切换 → 查找状态重算（索引归 0；对话框关闭态 F3 沿新文档）
     g_searchCtl.bind(g_docManager.activeDocument(), g_editors.activeWindow());
+    // 选区同文高亮：随活动文档重绑并重绘（bind 内 refresh：标签切换时新实例
+    // 选区不变、无 selChanged 事件，高亮须由重绑恢复，TC-S08；无文档重绑
+    // nullptr 清空状态与高亮）
+    g_selectionHighlighter.bind(g_docManager.activeDocument(), g_editors.activeWindow());
     const int idx = IndexOfDocument(g_docManager.activeDocument());
     if (idx >= 0) g_tabs.setActiveIndex(idx);  // 程序化激活（不触发回调）
     if (idx >= 0) g_docList.setActiveIndex(idx);  // 同款程序化激活（滚入可视区）
@@ -726,7 +759,8 @@ void OnActiveDocumentChanged() {
     TriggerSessionSave();
     // 外部文件改动检测：切换标签立即检测一次（不等下一轮 tick；恢复期跳过
     // ——启动恢复的文档逐个打开不触发检测，恢复完成后由首个 poll 兜底建快照；
-    // 模态期间活动切换不可达，UiLocked 为防御性判定）
+    // 模态确认框期间活动切换不可达，UiLocked 为防御性判定——非模态工具对话框
+    // 打开期间切标签照常立即检测）
     if (!g_restoring && !UiLocked()) {
         PollActiveDocumentNow();
     }
@@ -757,6 +791,12 @@ void OnDocumentContentChanged(core::Document* doc) {
     // 供 F3 继续——照旧版 contentsChange 恒重算语义）
     if (doc == g_docManager.activeDocument()) {
         g_searchCtl.onContentChanged();
+    }
+    // 选区同文高亮：外部内容变化（saveAs 遮蔽重载/编码重载/外部重载路径）
+    // 后重算；键入/撤销/重做路径经 SCN_UPDATEUI 的 selChanged 已覆盖，此处
+    // 双触发安全（refresh 幂等）。A3 防护阈值在 refresh 内统一判定
+    if (doc == g_docManager.activeDocument()) {
+        g_selectionHighlighter.refresh();
     }
     // M4 草稿：内容变化且脏 → 1000ms 防抖排队写；内容回到基线 → 立即删条目
     //（恢复期 g_restoring 屏蔽；恢复完成后由种子写入补挂，见 RestoreAtStartup）
@@ -865,14 +905,40 @@ public:
     int ReplaceAll() override { return g_searchCtl.replaceAll(); }
     void OnClosed() override {
         g_searchCtl.setHighlightsEnabled(false);  // DEC-009：清高亮（状态保留）
+        // 决策 A3：对话框关闭 → 解除挂起，按当前选区重绘同文高亮（内部 refresh）
+        g_selectionHighlighter.setSuspended(false);
         FocusActiveEditor();
     }
 };
 
 SearchClientAdapter g_searchClient;
 
-// Ctrl+F / Ctrl+H / 菜单「查找…/替换…」（无文档无操作，B5）
+// Ctrl+F / Ctrl+H / 菜单「查找…/替换…」。非模态：open() 立即返回，焦点归还
+// 由 SearchDialog::close → OnClosed 完成（本函数不再 FocusActiveEditor）
 void DoSearchDialog(bool replaceFocus) {
+    // A3：已打开 → 不重建；编辑器有单行选区且不是当前匹配（A3b：对话框打开
+    // 期间用户正在输入新查找串，编辑器选区仍是上次跳转留下的匹配——此时不覆盖
+    // 输入）→ 更新查找串并同步输入框；再聚焦查找/替换框。分支置于无文档守卫
+    // 之前：全部文档关闭后对话框仍打开时照样聚焦。
+    // A3c：查找串更新仅在焦点不在查找对话框内时执行。A6b 后 Ctrl+F/H 统一走
+    // 本函数，焦点在查找/替换框（正在输入）时不得用编辑器残留选区覆盖输入；
+    // A3b 以「选区 == 当前匹配」为判据，但 pattern 一变索引即复位，残留选区
+    // 不再是「当前匹配」，判据失效——故以焦点根窗口区分：焦点根为查找对话框
+    // → 只 refocus；焦点在主窗口/编辑器/其它窗口 → 维持 A3 更新
+    if (g_searchDialog.active()) {
+        if (GetAncestor(GetFocus(), GA_ROOT) != g_searchDialog.hwnd()) {
+            if (HWND sci = g_editors.activeWindow()) {
+                const std::string sel = editor::SelectionTextForSearch(sci);
+                if (!sel.empty() && !g_searchClient.SelectionIsCurrentMatch()) {
+                    g_searchCtl.setPattern(sel);  // 触发重算 + 高亮（onChanged → refreshState）
+                    g_searchDialog.syncPatternInput(core::utf8ToWide(sel));
+                }
+            }
+        }
+        if (replaceFocus) g_searchDialog.refocusReplace();
+        else g_searchDialog.refocusFind();
+        return;
+    }
     core::Document* doc = g_docManager.activeDocument();
     if (!doc) return;
     if (HWND sci = g_editors.activeWindow()) {
@@ -885,7 +951,10 @@ void DoSearchDialog(bool replaceFocus) {
     }
     g_searchCtl.setHighlightsEnabled(true);  // 打开期绘制全部匹配高亮
     g_searchDialog.open(g_mainWindow, replaceFocus);
-    FocusActiveEditor();  // 焦点定回编辑器（模态归还后双保险）
+    // 决策 A3/A11：查找对话框确实打开后才挂起同文高亮（立即清，避免与
+    // indicator 8/9 叠加）——窗口创建失败或 onOpened 内同步关闭时 active 为假，
+    // 不留下「一直挂起」的状态；关闭经 SearchClientAdapter::OnClosed 恢复
+    if (g_searchDialog.active()) g_selectionHighlighter.setSuspended(true);
 }
 
 // F3 / Shift+F3（关闭态；DEC-009：沿用缓存状态跳转，不恢复全部高亮）
@@ -900,58 +969,61 @@ void SearchJumpGlobal(bool forward) {
 // 编辑▸插入编号（列模式填充编号，任务C：editor 接线）
 // ---------------------------------------------------------------------------
 
-// 编辑▸插入编号…：模态对话框三参数 → 多光标批量填充。
+// 编辑▸插入编号…：非模态对话框三参数 → 多光标批量填充。
 // DEC-004：打开前**不**收缩多光标（与查找对话框 DEC-008 互斥语义相反——
-// 编号必须保住选区集合；模态期间宿主 EnableWindow 禁用，选区安全）。
+// 编号必须保住选区集合）。非模态期间用户可回到编辑器改变选区集合/切换
+// 文档，故不在打开时捕获 sci：A2 确定时按当时的活动编辑器重新校验多光标
+//（≥2 选区），不满足则不填充仅关闭（与既有路由守卫一致、无新状态）。
 // 对话框参数的进程内记忆/预填在 ui 层完成（DEC-005），此处只消费确定结果。
 void DoInsertNumbering() {
     HWND sci = g_editors.activeWindow();
     if (!sci) return;  // 无活动文档（欢迎页；菜单已置灰，防御）
     if (!editor::MultiCursorHost::active(sci)) return;  // 非多光标（理论不可达，防御）
-    ui::NumberingParams params;
-    // DEC-009：全局实例（原栈上局部）——模态期间 UiLocked() 生效，转发路径
-    // 推迟消化，防止活动编辑器在模态中被切换/销毁导致确定路径使用过期 sci
-    if (g_numberingDialog.showModal(g_mainWindow, params)) {
-        g_multiCursor.insertNumbering(sci, params.start, params.step, params.padZero);
-    }
-    FocusActiveEditor();  // 模态归还后焦点回编辑器（与查找对话框一致）
+    g_numberingDialog.open(g_mainWindow, [](bool accepted, const ui::NumberingParams& p) {
+        HWND now = g_editors.activeWindow();  // A2：按当时编辑器重新校验
+        if (accepted && now && editor::MultiCursorHost::active(now)) {
+            g_multiCursor.insertNumbering(now, p.start, p.step, p.padZero);
+        }
+        FocusActiveEditor();  // 焦点回编辑器（确定/取消同语义）
+    });
 }
 
 // ---------------------------------------------------------------------------
 // 视图▸字体…（编辑区字体与字号全局设置）
 // ---------------------------------------------------------------------------
 
-// 视图▸字体…：模态对话框预填当前字体 → 确定 = 全部实例即时应用 + 会话记忆。
-// 取消/Esc 不改设置（showModal false 不写回）；模态期间 UiLocked() 生效，
-// WM_CLOSE 被拒绝、单实例转发推迟（与查找/插入编号对话框同语义）。字号在
-// UI 层已钳 [6,72]，此处按防御再钳一次；族名为对话框枚举拼写（已安装校验
-// 在对话框确定路径完成）。
+// 视图▸字体…：非模态对话框预填当前字体 → 确定 = 全部实例即时应用 + 会话记忆。
+// 取消/Esc 不改设置（accepted=false）。字号在 UI 层已钳 [6,72]，此处按防御再
+// 钳一次；族名为对话框枚举拼写（已安装校验在对话框确定路径完成）。
 void DoFontDialog() {
-    ui::FontSelection sel;
-    sel.family = core::utf8ToWide(g_font.family);
-    sel.sizePt = g_font.sizePt;
-    if (g_fontDialog.showModal(g_mainWindow, sel)) {
-        g_font.family = core::wideToUtf8(sel.family);
-        g_font.sizePt = std::clamp(sel.sizePt, ui::fontdialog_metrics::FontSizeMin,
-                                   ui::fontdialog_metrics::FontSizeMax);
-        g_editors.setFont(g_font);  // 全部实例即时应用；新实例经 configure 继承
-        TriggerSessionSave();       // 500ms 防抖；退出前 flush 兜底
-    }
-    FocusActiveEditor();  // 焦点归还活动编辑器（无文档则主窗口）
+    ui::FontSelection prefill;
+    prefill.family = core::utf8ToWide(g_font.family);
+    prefill.sizePt = g_font.sizePt;
+    g_fontDialog.open(g_mainWindow, prefill, [](bool accepted, const ui::FontSelection& sel) {
+        if (accepted) {
+            g_font.family = core::wideToUtf8(sel.family);
+            g_font.sizePt = std::clamp(sel.sizePt, ui::fontdialog_metrics::FontSizeMin,
+                                       ui::fontdialog_metrics::FontSizeMax);
+            g_editors.setFont(g_font);  // 全部实例即时应用；新实例经 configure 继承
+            TriggerSessionSave();       // 500ms 防抖；退出前 flush 兜底
+        }
+        FocusActiveEditor();  // 焦点归还活动编辑器（无文档则主窗口）
+    });
 }
 
 // ---------------------------------------------------------------------------
 // 对话框与文件对话框
 // ---------------------------------------------------------------------------
 
+// 错误提示：非模态提示框（g_noticeHost；立即返回、不锁窗），焦点在提示关闭
+// 时自动归还。宿主正被模态确认框禁用时入队，模态结束后显示
 void ShowErrorDialog(const std::wstring& title, const std::wstring& message) {
     ui::DialogSpec spec;
     spec.title = title;
     spec.message = message;
     spec.buttons.push_back({L"确定", 1, true});
     spec.escId = 1;
-    g_dialogHost.showModal(g_mainWindow, spec);
-    FocusActiveEditor();
+    g_noticeHost.show(g_mainWindow, spec);
 }
 
 // 过滤器：DocumentManager::nameFilters 5 项分组过滤器（所有文件 / 文本 /
@@ -999,6 +1071,30 @@ DWORD DefaultTextFilterIndex() {
     return 1;
 }
 
+// 系统文件对话框（打开/另存为/重命名/文档列表）期间的模态门禁（决策 A4b）：
+//  - g_fileDialogOpen = true：uiLocked 语义（WM_CLOSE 拒绝、单实例转发排队、
+//    文件监测/轮询不重入），退出时恢复原值；
+//  - 禁用主窗口拥有的非模态弹层（查找/字体/编号对话框与提示框；与
+//    DialogHost::showModal 的 A4 共用 ui::DisableOwnedPopups 助手），结束后恢复
+//    ——与模态确认框同一契约「模态期间宿主及其弹层不可交互」：系统对话框本身
+//    已由 owner 关系屏蔽主窗口输入，须补齐的是这些兄弟弹层（此前文件对话框
+//    打开期间仍可在查找框点「全部替换」）。RAII：对话框任何退出路径均恢复
+struct SystemFileDialogScope {
+    SystemFileDialogScope() : previous(std::exchange(g_fileDialogOpen, true)) {
+        // 文件对话框窗口尚未创建（在 Get*FileName 内），不会被枚举到
+        disabled_ = ui::DisableOwnedPopups(g_mainWindow, nullptr);
+    }
+    ~SystemFileDialogScope() {
+        ui::RestoreOwnedPopups(disabled_);
+        g_fileDialogOpen = previous;
+    }
+    SystemFileDialogScope(const SystemFileDialogScope&) = delete;
+    SystemFileDialogScope& operator=(const SystemFileDialogScope&) = delete;
+
+    const bool previous;
+    std::vector<HWND> disabled_;
+};
+
 std::vector<std::filesystem::path> ShowOpenFileDialog() {
     if (ListIoSelftestActive() && g_listIoTestOpenPath) {
         auto path = std::exchange(g_listIoTestOpenPath, std::nullopt);
@@ -1017,9 +1113,11 @@ std::vector<std::filesystem::path> ShowOpenFileDialog() {
     ofn.lpstrTitle = L"打开文件";
     ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST |
                 OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
-    g_fileDialogOpen = true;
-    const BOOL ok = GetOpenFileNameW(&ofn);
-    g_fileDialogOpen = false;
+    BOOL ok = FALSE;
+    {
+        const SystemFileDialogScope modal;  // A4b：模态门禁 + 禁用兄弟弹层
+        ok = GetOpenFileNameW(&ofn);
+    }
     FocusActiveEditor();
     if (!ok) return paths;
     // 多选解析：dir\0file1\0file2\0\0；单选：完整路径\0
@@ -1056,9 +1154,11 @@ std::optional<std::filesystem::path> ShowSaveFileDialog(const core::Document* do
     ofn.lpstrDefExt = L"txt";  // 无扩展名时补默认扩展（旧系统对话框行为）
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY |
                 OFN_NOCHANGEDIR | OFN_NOREADONLYRETURN;
-    g_fileDialogOpen = true;
-    const BOOL ok = GetSaveFileNameW(&ofn);
-    g_fileDialogOpen = false;
+    BOOL ok = FALSE;
+    {
+        const SystemFileDialogScope modal;  // A4b：模态门禁 + 禁用兄弟弹层
+        ok = GetSaveFileNameW(&ofn);
+    }
     FocusActiveEditor();
     if (!ok || !buffer[0]) return std::nullopt;
     return std::filesystem::path(buffer);
@@ -1089,9 +1189,11 @@ std::optional<std::filesystem::path> ShowRenameFileDialog(const core::Document* 
     ofn.lpstrTitle = L"重命名";
     ofn.nFilterIndex = DefaultTextFilterIndex();  // 默认选中"文本文件 (*.txt)"，与另存为保持一致
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
-    g_fileDialogOpen = true;
-    const BOOL ok = GetSaveFileNameW(&ofn);
-    g_fileDialogOpen = false;
+    BOOL ok = FALSE;
+    {
+        const SystemFileDialogScope modal;  // A4b：模态门禁 + 禁用兄弟弹层
+        ok = GetSaveFileNameW(&ofn);
+    }
     FocusActiveEditor();
     if (!ok) {
         // 用户取消（CommDlgExtendedError()==0）维持静默；真失败不再吞掉（DEC-006）——
@@ -1112,13 +1214,8 @@ std::optional<std::filesystem::path> ShowRenameFileDialog(const core::Document* 
 // 命令实现（A1 全链路）
 // ---------------------------------------------------------------------------
 
-// 清单对话框和后台读取时使用现有模态门禁（单实例转发排队、关闭及轮询不重入）。
-struct DocumentListModalScope {
-    DocumentListModalScope() : previous(std::exchange(g_fileDialogOpen, true)) {}
-    ~DocumentListModalScope() { g_fileDialogOpen = previous; }
-    const bool previous;
-};
-
+// 文档列表文件对话框：复用 SystemFileDialogScope（A4b 之前仅置 g_fileDialogOpen
+// ——原 DocumentListModalScope；现与其他三处系统文件对话框同一门禁 + 兄弟弹层禁用）
 std::optional<std::filesystem::path> ShowDocumentListFileDialog(bool save) {
     if (ListIoSelftestActive()) {
         if (save) return g_listIoSelftestDir / L"saved.qcnote-list";
@@ -1145,7 +1242,7 @@ std::optional<std::filesystem::path> ShowDocumentListFileDialog(bool save) {
 
     DWORD dialogError = 0;
     {
-        const DocumentListModalScope modal;
+        const SystemFileDialogScope modal;  // A4b：模态门禁 + 禁用兄弟弹层
         if (save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn)) {
             std::filesystem::path picked(buffer.get());
             if (save && !picked.has_extension())
@@ -1319,14 +1416,16 @@ void ShowDocumentListFailures(const std::vector<core::OpenError>& failures) {
         ListIoNotice(spec.title, spec.message);
         return;
     }
-    if (g_dialogHost.showModal(g_mainWindow, spec) == 1) {
+    // 非模态提示：「复制全部详情」在关闭回调内执行（按值捕获失败列表——回调
+    // 晚于本函数返回执行，禁止引用捕获局部）
+    g_noticeHost.show(g_mainWindow, spec, [failures](int id) {
+        if (id != 1) return;
         std::wstring details;
         for (const auto& failure : failures)
             details += failure.path.native() + L"\r\n" + failure.message + L"\r\n\r\n";
         if (!CopyDocumentListDetails(details))
             ListIoNotice(L"文档列表", L"无法访问剪贴板。");
-    }
-    FocusActiveEditor();
+    });
 }
 
 void DoSaveDocumentList() {
@@ -1779,8 +1878,9 @@ void PollImportedDocument(core::Document& doc, const ImportedWatchState& state) 
 ///            打开，保存时重建（LocalStorage 原子写路径）；
 ///   Modified：干净 → 静默自动重载（reloadFromDisk 自动识别编码，DEC-003）；
 ///             脏 → 三选框（重新加载=1 默认 / 保留修改=2=Esc / 另存为…=3）。
-/// showModal 期间模态循环泵消息：timer 7 的 WM_TIMER 会重入到达，但 UiLocked
-/// 守卫跳过（天然防重入，需求「模态期间跳过本轮检测」）
+/// 模态确认框 showModal 期间模态循环泵消息：timer 7 的 WM_TIMER 会重入到达，
+/// 但 UiLocked 守卫跳过（天然防重入，需求「模态期间跳过本轮检测」）；非模态
+/// 提示框不锁窗，检测照常进行（提示经 g_noticeHost 入队不丢）
 void PollActiveDocumentNow() {
     core::Document* doc = g_docManager.activeDocument();
     if (!doc || doc->url().empty()) { DetachImportedWatch(); return; }
@@ -2283,14 +2383,32 @@ bool HandleGlobalShortcut(UINT vk) {
     if (UiLocked()) return false;
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    // A6b：Ctrl+F / Ctrl+H 始终由主循环处理——即使焦点在非模态工具对话框的复选框/
+    // 按钮上（此前被对话框吞掉、无法回到输入框），经 RouteCommand → DoSearchDialog
+    // 回到输入框或打开。焦点在查找框内时消息在此被消费、不再到达 EDIT 子类（其
+    // Ctrl+F/Ctrl+H refocus 仅在主循环未消费时兜底，两次 refocus 幂等无害）
+    if (ctrl && !shift && (vk == 'F' || vk == 'H')) {
+        RouteCommand(vk == 'F' ? ui::Command::FindDialog : ui::Command::ReplaceDialog);
+        return true;
+    }
+    const bool inToolDialog = FocusInNonModalDialog();
+    // A6b：焦点在工具对话框内时 Ctrl+Shift+H 与 Ctrl+H 同义（回到替换框/打开）——
+    // EDIT 子类化不区分 Shift 的既有 refocus 行为在此补齐复选框/按钮焦点场景。
+    // 编辑器焦点下 Ctrl+Shift+H 保持基线行为（主循环无既有全局映射，不新增快捷键）
+    if (inToolDialog && ctrl && shift && vk == 'H') {
+        RouteCommand(ui::Command::ReplaceDialog);
+        return true;
+    }
+    // A6：其余快捷键（Ctrl+N/O/S/W/Tab、F3）——键盘归属焦点窗口：焦点位于非模态
+    // 工具对话框内时不处理，交由对话框自身：消除 F3 双触发（主循环 SearchJumpGlobal
+    // + 对话框转发），Ctrl+N 等不误触主窗口命令。提示框不计入（A6b）
+    if (inToolDialog) return false;
     if (ctrl && !shift) {
         switch (vk) {
         case 'N': RouteCommand(ui::Command::NewDocument); return true;
         case 'O': RouteCommand(ui::Command::OpenDialog); return true;
         case 'S': RouteCommand(ui::Command::Save); return true;
         case 'W': RouteCommand(ui::Command::CloseTab); return true;
-        case 'F': RouteCommand(ui::Command::FindDialog); return true;  // M3 占位
-        case 'H': RouteCommand(ui::Command::ReplaceDialog); return true;  // M3 占位
         case VK_TAB: CycleTab(+1); return true;
         default: return false;
         }
@@ -2307,6 +2425,124 @@ bool HandleGlobalShortcut(UINT vk) {
         return true;
     }
     return false;
+}
+
+// 主消息循环与自测泵共用的「分发前拦截」（快捷键 + 拖拽 Esc），返回 true = 已
+// 消费（不产生 WM_CHAR、不分发）。 PumpUntil 据此复现真实主循环对键盘消息的
+// 处理（A6/A6b 归属判定同样生效），避免自测与生产路径分叉
+bool PreDispatchMessage(const MSG& msg) {
+    // 窗口级快捷键拦截（Ctrl+N/O/S/W、Ctrl+Shift+S、Ctrl+Tab/Shift+Tab、
+    // Ctrl+F/H、F3/Shift+F3）：焦点在编辑器时同样生效；菜单 tracking 模态
+    // 循环期间主循环不泵消息，天然屏蔽。Ctrl+F/H 不受 A6 归属限制（A6b：焦点在
+    // 工具对话框内也回输入框/打开）；其余快捷键在焦点位于工具对话框时放行
+    if (msg.message == WM_KEYDOWN && !g_selftestMenu && !g_selftestTabs &&
+        HandleGlobalShortcut(static_cast<UINT>(msg.wParam))) {
+        return true;  // 已消费：不产生 WM_CHAR、不分发
+    }
+    // 拖拽取消失效修复（DEC-004 方案①）：焦点在 Scintilla 编辑器子窗口时，
+    // 裸 Esc 经消息循环直达子窗口，主窗口 WM_KEYDOWN 收不到，拖拽无法取消；
+    // 故在消息循环层预拦截（与上方快捷键拦截同理，焦点在编辑器时同样生效）。
+    // 仅拖拽态独占：非拖拽态裸 Esc 语义完全不变（编辑器内 Esc/取消等既有
+    // 行为不受影响）。selftest-tabs 为同步直驱，消息循环泵消息时不可能处于
+    // 拖拽态，故无需 selftest 守卫。文档列表面板分隔条拖拽同款扩展（两种
+    // 拖拽互斥——单捕获唯一持有者，判定顺序仅作防御性回退）
+    if (msg.message == WM_KEYDOWN &&
+        static_cast<UINT>(msg.wParam) == VK_ESCAPE &&
+        (g_tabs.dragging() || g_docList.draggingSplitter())) {
+        if (g_tabs.dragging()) {
+            g_tabs.onKeyDown(VK_ESCAPE, false);  // Tab 拖拽态下取消拖拽
+        } else {
+            g_docList.onKeyDown(VK_ESCAPE);  // 面板分隔条拖拽态下取消回原宽
+        }
+        return true;  // 已消费：不产生 WM_CHAR、不分发到任何子窗口
+    }
+    return false;
+}
+
+// 自测消息泵（A7）：泵消息直到 done() 为真或超时。与主循环同一套分发前拦截；
+// WM_QUIT 重新入队透传并返回 false；主窗口销毁立即 false。返回 false 的阶段
+// 函数须先判 IsWindow(g_mainWindow) 再继续；对话框打开期间不要调用
+// SampleThemePixels（其内部逐样泵消息会重入阶段机）
+bool PumpUntil(const std::function<bool()>& done, DWORD timeoutMs = 5000) {
+    if (!done) return false;
+    const ULONGLONG start = GetTickCount64();
+    for (;;) {
+        if (done()) return true;
+        if (!IsWindow(g_mainWindow)) return false;
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                PostQuitMessage(static_cast<int>(msg.wParam));  // 透传主循环
+                return false;
+            }
+            if (!PreDispatchMessage(msg)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if (done()) return true;
+            if (!IsWindow(g_mainWindow)) return false;
+        }
+        if (GetTickCount64() - start >= timeoutMs) return false;
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
+    }
+}
+
+// —— 自测共用辅助（弹窗非模态化；doc/search/numbering 自测共用）——
+constexpr wchar_t kSearchDialogWinClass[] = L"QcnoteSearchDialogWindow";  // ui/searchdialog.cpp 窗口类
+constexpr wchar_t kNoticeWinClass[] = L"QcnoteNoticeWindow";               // ui/dialog.cpp 提示框窗口类
+
+// 本线程顶层窗口中指定类名的窗口计数（「重复 open 不产生第二个窗口」断言；
+// 模态确认框 QcnoteDialogWindow 与提示框 QcnoteNoticeWindow 类名独立，A5）
+int CountThreadWindowsOfClass(const wchar_t* cls) {
+    struct Ctx {
+        const wchar_t* cls;
+        int n;
+    } ctx{cls, 0};
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND h, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Ctx*>(lp);
+        wchar_t buf[64] = {};
+        if (GetClassNameW(h, buf, 64) && wcscmp(buf, c->cls) == 0) ++c->n;
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.n;
+}
+
+// 线程键状态守卫：自测期间显式设定 Ctrl 状态（Shift/Alt 一律抬起）。
+// GetKeyState 读线程键状态表，SetKeyboardState 仅影响本线程、不注入系统输入流
+//（防扰约定；与查找阶段 11 的 Alt 注入同手法）——HandleGlobalShortcut 的修饰键
+// 判定不受用户物理按键影响
+struct ScopedModifierState {
+    BYTE saved[256]{};
+    explicit ScopedModifierState(bool ctrlDown, bool shiftDown = false) {
+        GetKeyboardState(saved);
+        BYTE ks[256];
+        for (int i = 0; i < 256; ++i) ks[i] = saved[i];
+        ks[VK_CONTROL] = ctrlDown ? static_cast<BYTE>(ks[VK_CONTROL] | 0x80)
+                                  : static_cast<BYTE>(ks[VK_CONTROL] & 0x7F);
+        ks[VK_SHIFT] = shiftDown ? static_cast<BYTE>(ks[VK_SHIFT] | 0x80)
+                                 : static_cast<BYTE>(ks[VK_SHIFT] & 0x7F);
+        ks[VK_MENU] &= 0x7F;
+        SetKeyboardState(ks);
+    }
+    ~ScopedModifierState() { SetKeyboardState(saved); }
+    ScopedModifierState(const ScopedModifierState&) = delete;
+    ScopedModifierState& operator=(const ScopedModifierState&) = delete;
+};
+
+// 模拟主循环对一条 WM_KEYDOWN 的处理（与 wWinMain 主循环同一套分发前拦截）：
+// 返回 true = 被全局快捷键消费（未分发到目标窗口）；false = 已按真实路径分发
+bool DispatchKeyLikeMainLoop(HWND target, UINT vk) {
+    MSG m{};
+    m.hwnd = target;
+    m.message = WM_KEYDOWN;
+    m.wParam = vk;
+    m.lParam = 1;
+    const bool consumed = PreDispatchMessage(m);
+    if (!consumed) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    return consumed;
 }
 
 // ---------------------------------------------------------------------------
@@ -2959,6 +3195,10 @@ bool g_stDocAiUndo = false;     // TC-010：单光标一次 Ctrl+Z 整体回退�
 bool g_stDocAiUndoReplace = false;  // DEC-005 固化：选区替换 Enter 一次 UNDO 整体回退（实测边界）
 bool g_stDocAiUndoMulti = false;    // DEC-005 固化：多光标 Enter+缩进一次 UNDO 整体回退、选区数保持
 bool g_stDocAiPaste = false;    // TC-009：粘贴含换行文本不追加缩进
+// —— 弹窗非模态化（阶段 9）——
+bool g_stDocNotice = false;  // TC-M19：错误提示不锁窗；连续两条依次显示、窗口计数 1
+bool g_stDocModal = false;   // TC-M21：三选确认框保持模态（宿主禁用、WM_CLOSE 被拒、A4 禁用兄弟弹层）
+bool g_stDocNoticeQueued = false;  // TC-M26：模态期间提示入队不显示、结束后显示且不锁窗；提示关闭后焦点回提示显示前的窗口（模态尾为主窗口，O6 已知限制）；再关闭查找对话框后焦点回编辑器
 std::wstring g_docDetail;  // 各阶段采样明细（失败定位；写 <结果文件>.detail.txt）
 
 // 辅助：读编辑器全文（UTF-8）
@@ -3026,6 +3266,12 @@ void WriteDocSelftestResult() {
         {"auto-indent: selection-replace enter fully reverts in one undo, selection restored (DEC-005)", &g_stDocAiUndoReplace},
         {"auto-indent: multi-caret enter+indent fully reverts in one undo, selection count kept (DEC-005)", &g_stDocAiUndoMulti},
         {"auto-indent: paste with newlines appends no indent", &g_stDocAiPaste},
+        {"TC-M19 error notice is non-modal: main window stays enabled and unlocked, two notices shown in sequence",
+         &g_stDocNotice},
+        {"TC-M21 unsaved-choice dialog stays modal: owner disabled, WM_CLOSE rejected, escId returned, sibling popup re-enabled (A4)",
+         &g_stDocModal},
+        {"TC-M26 notice arriving during modal is queued, shown after modal without locking window; after notice close focus returns to the pre-notice window (main at modal tail, O6 known limit); closing the search dialog then returns focus to editor",
+         &g_stDocNoticeQueued},
     };
     bool all = true;
     std::ofstream f(out, std::ios::trunc);
@@ -3329,17 +3575,119 @@ void RunDocSelftestStage() {
             g_stDocToolbar = g_docManager.documentCount() == before + 1;
             CloseDocumentWithConfirm(g_docManager.activeDocument());  // 还原（干净→直接关）
         }
-        // —— 打开失败错误对话框（UI 错误路径 + 模态退出注入）——
+        // —— 打开失败错误提示（非模态提示框 g_noticeHost；TC-M19）——
         {
             const size_t before = g_docManager.documentCount();
-            g_dialogHost.onOpened = [] {
-                if (HWND h = g_dialogHost.dialogWindowForTest()) {
-                    PostMessageW(h, WM_KEYDOWN, VK_RETURN, 0);
-                }
+            int opened = 0;  // onOpened 计数（两条提示各一次）
+            g_noticeHost.onOpened = [&opened] {
+                ++opened;
+                if (HWND h = g_noticeHost.hwnd()) PostMessageW(h, WM_KEYDOWN, VK_RETURN, 0);
             };
-            DoOpenPaths({g_selftestBaseDir / L"不存在的文件-自测.txt"});
-            g_dialogHost.onOpened = nullptr;
-            g_stDocErrorDlg = g_docManager.documentCount() == before;  // 失败不产生文档
+            DoOpenPaths({g_selftestBaseDir / L"不存在的文件-自测.txt"});  // 立即返回（不阻塞）
+            const bool firstShown = g_noticeHost.active() && opened == 1 &&
+                                    IsWindowEnabled(g_mainWindow) && !UiLocked() &&
+                                    CountThreadWindowsOfClass(kNoticeWinClass) == 1;
+            DoOpenPaths({g_selftestBaseDir / L"不存在的文件-自测.txt"});  // 第二条：入队
+            const bool queued = g_noticeHost.queuedCountForTest() == 1 &&
+                                CountThreadWindowsOfClass(kNoticeWinClass) == 1 &&
+                                IsWindowEnabled(g_mainWindow);
+            // 泵到两条提示全部关闭（第一条 Enter 关闭 → drain 显示第二条 → 再关闭）
+            const bool allClosed = PumpUntil([&opened] {
+                return opened == 2 && !g_noticeHost.active() && g_noticeHost.queuedCountForTest() == 0;
+            });
+            g_noticeHost.onOpened = nullptr;
+            g_stDocErrorDlg = IsWindow(g_mainWindow) &&
+                              g_docManager.documentCount() == before;  // 失败不产生文档
+            g_stDocNotice = allClosed && firstShown && queued && IsWindow(g_mainWindow) &&
+                            g_docManager.documentCount() == before &&
+                            CountThreadWindowsOfClass(kNoticeWinClass) == 0;
+            g_docDetail += L"[stage9-notice] opened=" + std::to_wstring(opened) +
+                           L" firstShown=" + std::to_wstring(firstShown ? 1 : 0) +
+                           L" queued=" + std::to_wstring(queued ? 1 : 0) +
+                           L" allClosed=" + std::to_wstring(allClosed ? 1 : 0) + L"\n";
+        }
+        // —— TC-M21：未保存三选确认框保持模态（宿主禁用、WM_CLOSE 被拒、Esc 返回
+        //    escId=3、文档保留）；A4：模态期间非模态查找对话框一并禁用、结束恢复。
+        //    TC-M26 扩展：模态期间到达的提示入队不显示（A1），模态结束后经
+        //    onModalEnded → drain 显示且不锁窗；提示关闭后焦点回提示显示前的
+        //    窗口（模态尾为主窗口，O6 已知限制），再关闭查找对话框后焦点回
+        //    编辑器 ——
+        {
+            core::Document* dirty = g_docManager.activeDocument();
+            HWND ds = g_editors.activeWindow();
+            bool sampled = false;
+            bool noticeQueued = false;   // 模态期间：入队且未显示
+            bool noticeShown = false;    // 模态结束后：已显示、不锁窗
+            bool noticeClosed = false;   // Enter 关闭提示
+            HWND focusAfterNotice = nullptr;  // 提示关闭后的焦点（明细）
+            bool focusEditor = false;    // 关闭查找对话框后焦点回编辑器（提示关闭后的焦点见 focusAfterNotice 采样）
+            if (!dirty || !ds) {
+                g_stDocModal = false;
+            } else {
+                TypeIntoEditor(dirty, L"z");  // 置脏
+                RouteCommand(ui::Command::FindDialog);  // 非模态：打开期间主窗口可用
+                const HWND searchDlg = g_searchDialog.hwnd();
+                const bool searchOpen = g_searchDialog.active() && searchDlg != nullptr &&
+                                        IsWindowEnabled(searchDlg);
+                g_dialogHost.onOpened = [&] {
+                    sampled = !IsWindowEnabled(g_mainWindow) && UiLocked() &&
+                              CountThreadWindowsOfClass(L"QcnoteDialogWindow") == 1 &&
+                              (!searchOpen || !IsWindowEnabled(searchDlg));  // A4
+                    // TC-M26：模态期间到达的提示 → 入队（不显示、不产生提示窗口）
+                    ShowErrorDialog(L"自测提示", L"模态期间入队的提示");
+                    noticeQueued = !g_noticeHost.active() &&
+                                   g_noticeHost.queuedCountForTest() == 1 &&
+                                   CountThreadWindowsOfClass(kNoticeWinClass) == 0;
+                    PostMessageW(g_mainWindow, WM_CLOSE, 0, 0);  // 模态期间 WM_CLOSE 被拒
+                    if (HWND h = g_dialogHost.hwnd()) PostMessageW(h, WM_KEYDOWN, VK_ESCAPE, 0);  // 「取消」
+                };
+                const int choice = ShowUnsavedChoiceDialog(dirty->displayName());
+                g_dialogHost.onOpened = nullptr;
+                const bool restored = IsWindow(g_mainWindow) && IsWindowEnabled(g_mainWindow) &&
+                                       !g_dialogHost.active() && !UiLocked() &&
+                                       (!searchOpen || IsWindowEnabled(searchDlg));
+                // 模态结束：组装层 onModalEnded → drain 已显示入队提示；主窗口可用不锁窗
+                const HWND noticeHwnd = g_noticeHost.hwnd();
+                noticeShown = choice == 3 && noticeQueued && g_noticeHost.active() &&
+                              noticeHwnd != nullptr && IsWindowEnabled(noticeHwnd) &&
+                              g_noticeHost.queuedCountForTest() == 0 &&
+                              IsWindowEnabled(g_mainWindow) && !UiLocked() &&
+                              CountThreadWindowsOfClass(kNoticeWinClass) == 1 &&
+                              (!searchOpen || IsWindowEnabled(searchDlg));
+                // 关闭提示（Enter = 默认按钮「确定」）：不锁窗 → WM_CLOSE 也可退出的
+                // 前提下提示自身可正常关闭
+                if (noticeHwnd) PostMessageW(noticeHwnd, WM_KEYDOWN, VK_RETURN, 0);
+                noticeClosed = PumpUntil([] { return !g_noticeHost.active(); }) &&
+                               CountThreadWindowsOfClass(kNoticeWinClass) == 0 &&
+                               IsWindow(g_mainWindow) && !UiLocked();
+                focusAfterNotice = GetFocus();
+                g_searchDialog.close();  // 收场（OnClosed 归还焦点）
+                focusEditor = GetFocus() == ds;
+                g_stDocModal = searchOpen && sampled && choice == 3 && restored &&
+                               !g_searchDialog.active() && dirty->modified() &&
+                               IndexOfDocument(dirty) >= 0 &&
+                               g_docManager.activeDocument() == dirty;
+                g_stDocNoticeQueued = noticeQueued && noticeShown && noticeClosed &&
+                                      focusEditor && dirty->modified() &&
+                                      g_docManager.activeDocument() == dirty;
+                SendMessageW(ds, SCI_UNDO, 0, 0);  // 撤销键入 → 回到干净态
+                g_docDetail += L"[stage9-modal] searchOpen=" + std::to_wstring(searchOpen ? 1 : 0) +
+                               L" sampled=" + std::to_wstring(sampled ? 1 : 0) + L" choice=" +
+                               std::to_wstring(choice) + L" restored=" +
+                               std::to_wstring(restored ? 1 : 0) + L"\n";
+                g_docDetail += L"[stage9-m26] queued=" + std::to_wstring(noticeQueued ? 1 : 0) +
+                               L" shown=" + std::to_wstring(noticeShown ? 1 : 0) +
+                               L" closed=" + std::to_wstring(noticeClosed ? 1 : 0) +
+                               L" focusAfterNotice=" +
+                               (focusAfterNotice == g_mainWindow
+                                    ? L"main"
+                                    : focusAfterNotice == searchDlg
+                                          ? L"searchDlg"
+                                          : focusAfterNotice == ds ? L"editor"
+                                                                   : L"other") +
+                               L" focusEditorAfterSearchClose=" +
+                               std::to_wstring(focusEditor ? 1 : 0) + L"\n";
+            }
         }
         PostMessageW(g_mainWindow, kMsgDocSelftestStage, 0, 0);
     } else if (g_docStage == 10) {
@@ -3624,9 +3972,10 @@ void RunDocSelftestStage() {
 // 驱动方式（DEC-011）：生产 timer 7 每 tick 先跑 PollActiveDocumentNow（完整
 // 生产管线），随后推进阶段等待计数——磁盘改动与断言之间保证确定轮数的生产
 // poll 发生（posted 消息优先于 WM_TIMER 生成，故阶段消息在计数到 0 的 tick 内
-// 投递，而非改动后立刻投递）。模态对话框经 g_dialogHost.onOpened 注入键盘
-// （Enter=默认按钮=「重新加载」/「确定」，Esc=escId=「保留修改」）——真实
-// 模态路径；「另存为…」（TC-104）经等价路径模拟（系统文件对话框不可自动化，
+// 投递，而非改动后立刻投递）。决策类三选框为模态（g_dialogHost.onOpened 注入
+// 键盘：Enter=默认按钮=「重新加载」，Esc=escId=「保留修改」）；删除提示为
+// 非模态提示框（g_noticeHost.onOpened，Enter=「确定」）——两者同一口径计数，
+// g_fwDialogCount 不变；「另存为…」（TC-104）经等价路径模拟（系统文件对话框不可自动化，
 // 与 --selftest-doc 的 saveAs 阶段同约定：直调 acknowledge + g_docManager.saveAs
 // + markSaved——与生产 choice-3 分支组合的同一组函数）。
 // ---------------------------------------------------------------------------
@@ -3754,17 +4103,21 @@ void RunFileWatchSelftestStage() {
         g_stFwSetup = g_stFwSetup && opened.has_value() &&
                       g_docManager.activeDocument() == *opened;
         // 对话框采样 + 自动应答挂全程（未期望对话框兜底关闭防悬挂：Enter=
-        // 默认按钮，断言经 g_fwDialogCount 判定失败）
+        // 默认按钮，断言经 g_fwDialogCount 判定失败）。模态三选框
+        //（g_dialogHost）与非模态删除提示（g_noticeHost，ShowErrorDialog 路径）
+        // 同一回调计数/应答——提示框非模态，onOpened 内 PostMessage 后由主循环
+        // 消化关闭，检测与阶段计数照常推进
         g_fwAutoKey = VK_RETURN;
         g_fwDialogCount = 0;
-        g_dialogHost.onOpened = [] {
+        const auto fwAnswer = [] {
             ++g_fwDialogCount;
             if (g_fwAutoKey != 0) {
-                if (HWND h = g_dialogHost.dialogWindowForTest()) {
-                    PostMessageW(h, WM_KEYDOWN, g_fwAutoKey, 0);
-                }
+                HWND h = g_dialogHost.active() ? g_dialogHost.hwnd() : g_noticeHost.hwnd();
+                if (h) PostMessageW(h, WM_KEYDOWN, g_fwAutoKey, 0);
             }
         };
+        g_dialogHost.onOpened = fwAnswer;
+        g_noticeHost.onOpened = fwAnswer;
         g_fwDetail += L"[stage0] setup=" + std::wstring(g_stFwSetup ? L"1" : L"0") +
                       L" docs=" + std::to_wstring(g_docManager.documentCount()) + L"\n";
         g_fileWatchWaitTicks = 2;  // 稳态余量（快照已由 openPath 立即检测建立）
@@ -4022,6 +4375,7 @@ void RunFileWatchSelftestStage() {
             g_docManager.closeDocument(d);  // 均干净：直接关（无对话框）
         }
         g_dialogHost.onOpened = nullptr;
+        g_noticeHost.onOpened = nullptr;
         WriteFileWatchSelftestResult();
         PostMessageW(g_mainWindow, WM_CLOSE, 0, 0);
     }
@@ -4433,9 +4787,15 @@ void RunDocListSelftestStage() {
 // ---------------------------------------------------------------------------
 // M3-B 查找替换 + 多光标自动化验证（--selftest-search[=<结果文件>]）
 //
-// 驱动方式：对话框模态循环内经投递 kMsgSearchSelftestStage 逐阶段推进（主
-// 窗口 EnableWindow 禁用不影响消息投递）；对话框内控件用同步 SendMessage
-// 驱动（EDIT WM_CHAR/WM_KEYDOWN、按钮/复选 WM_LBUTTONDOWN/UP 命中几何）。
+// 驱动方式（A7：保留阶段机 + 嵌套泵）：查找对话框非模态后，阶段 0 经
+// RouteCommand(FindDialog) 打开即返回，随后 PumpUntil(!active) 泵消息到对话框
+// 关闭——投递给主窗口的 kMsgSearchSelftestStage 阶段消息（1..6）在泵内推进；
+// 对话框内控件用同步 SendMessage 驱动（EDIT WM_CHAR/WM_KEYDOWN、按钮/复选
+// WM_LBUTTONDOWN/UP 命中几何）。阶段 7+ 在对话框关闭态由主循环推进；阶段
+// 12+ 为非模态新场景（TC-M10..M14、M22、M24、M15）；阶段 19..24 为选区同文
+// 高亮场景（TC-S04..S10，需求-选区相同文本高亮；采样前泵一拍让 SCN_UPDATEUI
+// 的 selChanged → SelectionHighlighter::refresh 走完）；阶段 25..28 为 A6b/A4b/
+// A3c 场景（TC-M27/M28/M30/M31）。
 // ---------------------------------------------------------------------------
 
 bool g_stSchPrefill = false, g_stSchCount = false, g_stSchEnterWrap = false;
@@ -4446,12 +4806,42 @@ bool g_stSchCtrlD = false, g_stSchAllOcc = false, g_stSchAddLine = false;
 bool g_stSchImeDist = false, g_stSchUndoOnceMc = false, g_stSchPasteDist = false;
 bool g_stSchPasteFull = false, g_stSchCopyJoin = false, g_stSchLineEnds = false;
 bool g_stSchKbColumn = false;
+// —— 弹窗非模态化（阶段 0 + 阶段 12+）——
+bool g_stSchNonModal = false;       // 阶段 0：宿主可用/owner=主窗口/同类窗口 1/关闭不改位置与选区
+bool g_stSchLiveEdit = false;      // TC-M10：打开期间编辑器键入 → 计数/状态行实时变化
+bool g_stSchRefocus = false;       // TC-M11：重复 Ctrl+F/H → 1 窗口、A3 更新查找串、A3b 不覆盖、焦点归位
+bool g_stSchEditorF3 = false;      // TC-M12：编辑器焦点 F3 跳转并刷新状态行
+bool g_stSchTabSwitch = false;     // TC-M13：切换标签 → 计数重算 + 新编辑器高亮
+bool g_stSchMultiConv = false;     // TC-M14：多选区 + 对话框 Enter → 收敛单选区、状态栏光标数
+bool g_stSchNoDocs = false;        // TC-M22：关闭全部文档 → 仍打开/无匹配/操作安全/Esc 焦点回主窗
+bool g_stSchKeyOwner = false;      // TC-M24：键盘归属（对话框内 F3/Ctrl+N；编辑器 F3/Ctrl+F A3b）
+bool g_stSchCloseWhileOpen = false;  // TC-M15：重新打开查找后 WM_CLOSE 正常退出（退出由脚本判定）
+RECT g_schDlgRectAtOpen{};         // 阶段 0 打开时对话框矩形（关闭前比对：位置不变）
+RECT g_schDlgRectBeforeClose{};    // 阶段 6 关闭前对话框矩形
+int g_schSelStartBeforeClose = -1; // 阶段 6 关闭前编辑器选区（关闭后比对：不变）
+int g_schSelEndBeforeClose = -1;
 // 列选鼠标按下/拖拽（修复 1+3：剥 MK_SHIFT 转发 + 矩形虚拟列；DEC-007 后
 // Alt 一律物理键状态，注入形态与真实系统输入重合）
 bool g_stSchNativeFlags = false, g_stSchMouseRect = false, g_stSchRectVirtual = false;
 bool g_stSchKbColEmpty = false;
 bool g_stSchMouseTap = false;   // C-3：按下即松开（无拖动）→ 非矩形、无残留
 bool g_stSchX1NotAlt = false;   // A-2 锁定：X1 侧键（wParam 0x20）不误触发 Alt+click
+// —— 选区同文高亮（需求-选区相同文本高亮；阶段 19..24 = TC-S04..S10）——
+bool g_stSelHlWordSub = false;    // TC-S04：整词/子串匹配、取消清高亮
+bool g_stSelHlMultiCur = false;   // TC-S05：多光标不高亮、Esc 收缩恢复
+bool g_stSelHlSuspend = false;    // TC-S06：查找对话框打开挂起、关闭恢复
+bool g_stSelHlEditUndo = false;   // TC-S07：键入/撤销/重做跟随；高亮不动 modified/canUndo
+bool g_stSelHlTabSwitch = false;  // TC-S08：两文档切换各自高亮一致
+bool g_stSelHlPerf1MB = false;    // TC-S09：1 MB 文档溢出提前终止路径 refresh ≤ 8ms
+bool g_stSelHlPerfFull = false;   // TC-S09 扩展（A7）：非溢出全量扫描 + 绘制 ≤ 8ms
+bool g_stSelHlPerfPatho = false;  // TC-S09 扩展（A7）：病态输入（单字符游程选末尾 200B）≤ 50ms
+bool g_stSelHlPerfCapDraw = false;  // TC-S09 扩展（A8）：~5000 处超绘制上限 2000 → 不绘制（indicator 10 全 0）且 refresh ≤ 8ms
+bool g_stSelHlOver4MB = false;    // TC-S10：> 4 MB 文档不高亮（A3 防护）
+// —— 累计总审返修（A6b/A4b）——
+bool g_stSchKeyOwnerA6b = false;  // TC-M27：复选框/按钮焦点下 Ctrl+F/H/Ctrl+Shift+H 回输入框；对话框内 F3 仅一次
+bool g_stSchNoticeShortcuts = false;  // TC-M28：提示显示中 Ctrl+S / F3 / Ctrl+N 照常生效
+bool g_stSchFileDialogScope = false;  // TC-M30：SystemFileDialogScope 等价路径（A4b）
+bool g_stSchFocusGuard = false;  // TC-M31（A3c）：焦点在查找对话框内 Ctrl+F/H 不覆盖输入；对照焦点在编辑器时 A3 更新
 
 // 测试内容（字节偏移在注释中给出）
 const std::string kSearchContent = "foo abc foo\nbar foo\nabc\nfoofoo";
@@ -4520,6 +4910,51 @@ void WriteSearchSelftestResult() {
         {"keyboard column select keeps virtual col on empty line", &g_stSchKbColEmpty},
         {"mouse down+up without drag leaves single caret at press point (C-3)", &g_stSchMouseTap},
         {"X1 button (MK_XBUTTON1) click not misread as alt+click (DEC-007/A-2)", &g_stSchX1NotAlt},
+        {"non-modal open: owner stays enabled, owned popup, single window class; close keeps caret and position",
+         &g_stSchNonModal},
+        {"TC-M10 typing in editor while dialog open recomputes count and status live",
+         &g_stSchLiveEdit},
+        {"TC-M11 repeat ctrl+f/ctrl+h: one window, selection becomes pattern (A3), current match kept (A3b: selection on non-first match + case-different pattern, editor focus), focus in field",
+         &g_stSchRefocus},
+        {"TC-M12 editor-focused F3 still jumps and refreshes status line",
+         &g_stSchEditorF3},
+        {"TC-M13 tab switch recomputes count and repaints highlights on new editor",
+         &g_stSchTabSwitch},
+        {"TC-M14 multi-cursor then dialog enter converges to one selection, statusbar cursor count updated",
+         &g_stSchMultiConv},
+        {"TC-M22 close all docs keeps dialog open with no-match status, edits safe, esc returns focus to main",
+         &g_stSchNoDocs},
+        {"TC-M24 keyboard ownership: f3/ctrl+n inside dialog not routed to main; editor f3 jumps, ctrl+f honours A3b (selection on non-first current match keeps typed pattern)",
+         &g_stSchKeyOwner},
+        {"TC-M15 reopened dialog then WM_CLOSE exits cleanly with results written", &g_stSchCloseWhileOpen},
+        {"TC-S04 selection occurrence highlight: whole-word then substring matching, cancel clears",
+         &g_stSelHlWordSub},
+        {"TC-S05 multi-cursor suppresses occurrence highlight, esc collapse restores",
+         &g_stSelHlMultiCur},
+        {"TC-S06 search dialog open suspends occurrence highlight, close restores",
+         &g_stSelHlSuspend},
+        {"TC-S07 typing/undo/redo follows highlight; highlight itself does not touch modified/canUndo",
+         &g_stSelHlEditUndo},
+        {"TC-S08 two documents keep their own occurrence highlights across tab switches",
+         &g_stSelHlTabSwitch},
+        {"TC-S09 1MB document overflow early-terminate path: selection refresh within 8ms (timing in detail)",
+         &g_stSelHlPerf1MB},
+        {"TC-S09 full scan + draw on 1MB document (non-overflow, ~500 matches) within 8ms (A7; ~5000-match draw-cap case asserted separately, A8)",
+         &g_stSelHlPerfFull},
+        {"TC-S09 draw cap on 1MB document (~5000 matches exceed kMaxDrawOccurrences 2000): not drawn, refresh within 8ms (A8)",
+         &g_stSelHlPerfCapDraw},
+        {"TC-S09 pathological input (1MB single-char run, select last 200 bytes) within 50ms (A7, timing in detail)",
+         &g_stSelHlPerfPatho},
+        {"TC-S10 >4MB document selection not highlighted (A3 guard)",
+         &g_stSelHlOver4MB},
+        {"TC-M27 checkbox/button focus: ctrl+f/ctrl+h/ctrl+shift+h return focus to fields via main loop (A6b); f3 inside dialog jumps once",
+         &g_stSchKeyOwnerA6b},
+        {"TC-M28 notice showing: ctrl+s / f3 / ctrl+n main shortcuts still work (notice not counted in A6)",
+         &g_stSchNoticeShortcuts},
+        {"TC-M30 system file dialog scope: uiLocked, sibling popups disabled during, restored after (A4b equivalent path)",
+         &g_stSchFileDialogScope},
+        {"TC-M31 focus inside search dialog (field, or dialog root after tab to checkbox): repeated ctrl+f/ctrl+h keeps typed pattern (A3c); control case with editor focus updates pattern (A3)",
+         &g_stSchFocusGuard},
     };
     bool all = true;
     std::ofstream f(out, std::ios::trunc);
@@ -4588,19 +5023,48 @@ void RunSearchSelftestStage() {
                 g_stSchPrefill = g_stSchPrefill && posOk;
                 PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
             };
-            RouteCommand(ui::Command::FindDialog);  // 模态（阻塞至阶段 7 关闭）
+            RouteCommand(ui::Command::FindDialog);  // 非模态：立即返回（阶段 1..6 在下方泵内推进）
             g_searchDialog.onOpened = nullptr;
-            // —— 关闭后断言（DEC-009）——
+            // —— 打开态采样（非模态）：宿主可用、owner 为主窗口、同类窗口恰 1 ——
+            HWND dlg = g_searchDialog.dialogWindowForTest();
+            RECT wr{};
+            if (dlg) GetWindowRect(dlg, &wr);
+            g_schDlgRectAtOpen = wr;
+            g_stSchNonModal = dlg != nullptr && IsWindowEnabled(g_mainWindow) && !UiLocked() &&
+                              GetWindow(dlg, GW_OWNER) == g_mainWindow &&
+                              CountThreadWindowsOfClass(kSearchDialogWinClass) == 1;
+            // —— 泵到对话框关闭：阶段 1..6 经投递的阶段消息在泵内推进（阶段 6 Esc）——
+            const bool closed = PumpUntil([] { return !g_searchDialog.active(); });
+            if (!IsWindow(g_mainWindow)) return;  // 泵返回 false 的防御
+            // —— 关闭后断言（DEC-009 + 位置不变）——
             HWND s = g_editors.activeWindow();
             g_stSchCloseKeep =
-                g_searchCtl.matchCount() == 4 &&  // 匹配状态保留（替换后的 4 处）
+                closed && g_searchCtl.matchCount() == 4 &&  // 匹配状态保留（替换后的 4 处）
                 SendMessageW(s, SCI_INDICATORVALUEAT, editor::kIndicatorSearchMatch, 8) == 0 &&
                 GetFocus() == s;  // 焦点回编辑器
+            const auto selOf = [s](int msg) {
+                return static_cast<int>(SendMessageW(s, msg, 0, 0));
+            };
+            g_stSchNonModal = g_stSchNonModal && closed &&
+                              EqualRect(&g_schDlgRectAtOpen, &g_schDlgRectBeforeClose) &&
+                              selOf(SCI_GETSELECTIONSTART) == g_schSelStartBeforeClose &&
+                              selOf(SCI_GETSELECTIONEND) == g_schSelEndBeforeClose;
+            g_searchDetail +=
+                L"[nonmodal] open=" + std::to_wstring(g_stSchNonModal ? 1 : 0) +
+                L" closed=" + std::to_wstring(closed ? 1 : 0) +
+                L" rectOpen=(" + std::to_wstring(g_schDlgRectAtOpen.left) + L"," +
+                std::to_wstring(g_schDlgRectAtOpen.top) + L") rectBeforeClose=(" +
+                std::to_wstring(g_schDlgRectBeforeClose.left) + L"," +
+                std::to_wstring(g_schDlgRectBeforeClose.top) + L") sel=" +
+                std::to_wstring(selOf(SCI_GETSELECTIONSTART)) + L"," +
+                std::to_wstring(selOf(SCI_GETSELECTIONEND)) + L" expected=" +
+                std::to_wstring(g_schSelStartBeforeClose) + L"," +
+                std::to_wstring(g_schSelEndBeforeClose) + L"\n";
         }
         PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
     } else if (g_searchStage == 1) {
         g_searchStage = 2;
-        // （模态循环内）Enter 环绕推进（预填选区已在首个匹配上 → 首按即推进）
+        // （阶段 0 的泵内）Enter 环绕推进（预填选区已在首个匹配上 → 首按即推进）
         HWND edit = g_searchDialog.findEditForTest();
         HWND s = g_editors.activeWindow();
         const int expect[] = {8, 16, 24, 27, 0};  // 5 次按下（含环绕回 0）
@@ -4704,8 +5168,18 @@ void RunSearchSelftestStage() {
     } else if (g_searchStage == 6) {
         g_searchStage = 7;
         // —— Esc 关闭（DEC-009：高亮清、状态留）——
+        // 关闭前采样对话框矩形与编辑器选区（阶段 0 泵返回后断言关闭不改位置）
+        if (HWND d = g_searchDialog.dialogWindowForTest()) {
+            GetWindowRect(d, &g_schDlgRectBeforeClose);
+        }
+        HWND s6 = g_editors.activeWindow();
+        g_schSelStartBeforeClose =
+            static_cast<int>(SendMessageW(s6, SCI_GETSELECTIONSTART, 0, 0));
+        g_schSelEndBeforeClose =
+            static_cast<int>(SendMessageW(s6, SCI_GETSELECTIONEND, 0, 0));
         SendMessageW(g_searchDialog.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
-        // 模态循环在本阶段返回后退出；后续断言在阶段 0 的 RouteCommand 返回处
+        // 非模态：close 同步销毁窗口；阶段 0 的 PumpUntil(!active) 随即返回
+        //（后续断言在阶段 0 的泵返回处）
     } else if (g_searchStage == 7) {
         g_searchStage = 8;
         // —— 关闭态 F3（不恢复高亮）+ 缓存失效 ——
@@ -5110,8 +5584,1030 @@ void RunSearchSelftestStage() {
                               SendMessageW(s, SCI_GETSELECTIONSTART, 0, 0))) +
                           L" end=" + std::to_wstring(static_cast<int>(
                               SendMessageW(s, SCI_GETSELECTIONEND, 0, 0))) + L"\n";
-
+        // 非模态新场景在后续阶段推进（对话框关闭态 → 阶段 12 重新打开）
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 12) {
+        g_searchStage = 13;
+        // —— TC-M10：非模态打开期间向编辑器注入 WM_CHAR → 计数/状态行实时变化 ——
+        core::Document* doc = g_docManager.activeDocument();
+        doc->setContent("foo abc foo\nbar\n");
+        HWND s = g_editors.activeWindow();
+        SendMessageW(s, SCI_SETSEL, 0, 0);  // 无选区：打开路径沿用上次查找串
+        g_searchCtl.setPattern("foo");      // 2 处（阶段 0 关闭态保留的 pattern 被替换）
+        RouteCommand(ui::Command::FindDialog);
+        bool ok = g_searchDialog.active() && IsWindowEnabled(g_mainWindow) && !UiLocked() &&
+                  g_searchCtl.matchCount() == 2 && CountThreadWindowsOfClass(kSearchDialogWinClass) == 1;
+        const int countBefore = g_searchCtl.matchCount();
+        const std::wstring statusBefore = g_searchDialog.statusTextForTest();
+        TypeIntoEditor(doc, L"foo ");  // 编辑器键入（对话框打开、焦点在对话框）
+        ok = ok && doc->content() == "foo foo abc foo\nbar\n" &&
+             g_searchCtl.matchCount() == 3 &&
+             g_searchDialog.statusTextForTest().find(L"共 3 个") != std::wstring::npos &&
+             SendMessageW(s, SCI_INDICATORVALUEAT, editor::kIndicatorSearchMatch, 0) == 1 &&
+             SendMessageW(s, SCI_INDICATORVALUEAT, editor::kIndicatorSearchMatch, 3) == 0 &&
+             g_searchDialog.active();
+        g_stSchLiveEdit = ok;
+        g_searchDetail += L"[m10] before=" + std::to_wstring(countBefore) + L"/\"" + statusBefore +
+                          L"\" after=" + std::to_wstring(g_searchCtl.matchCount()) + L"/\"" +
+                          g_searchDialog.statusTextForTest() + L"\" content=" +
+                          core::utf8ToWide(doc->content()) + L"\n";
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 13) {
+        g_searchStage = 14;
+        // —— TC-M11：A3 重复 Ctrl+F / Ctrl+H ——
+        // 覆盖点分工：A3 = 本条 (1)（焦点在编辑器、选区非当前匹配 → 更新查找串）；
+        // A3b = 本条 (2) 显式非巧合结构：选区停在非首匹配、查找框为字节不同的
+        // 同义串、焦点在编辑器 → Ctrl+F 不覆盖（判据是「选区 == 当前匹配」而非
+        // 「与首匹配比较」或「字面比较选区文本」，退化实现在此即红）；A3c（焦点
+        // 在对话框内不更新）由 TC-M31 覆盖
+        HWND s = g_editors.activeWindow();
+        HWND edit = g_searchDialog.findEditForTest();
+        wchar_t buf[32] = {};
+        // (1) A3：内容 "foo foo abc foo\nbar\n"（TC-M10 键入后）："abc" 在 [8,11)
+        SendMessageW(s, SCI_SETSEL, 8, 11);  // 选 "abc"（非当前匹配 → A3 更新查找串）
+        SetFocus(s);  // A3/A3b 更新判据的前提：焦点不在查找对话框内（A3c 见 TC-M31）
+        RouteCommand(ui::Command::FindDialog);
+        GetWindowTextW(edit, buf, 32);
+        bool ok = CountThreadWindowsOfClass(kSearchDialogWinClass) == 1 &&
+                  wcscmp(buf, L"abc") == 0 && GetFocus() == edit &&
+                  g_searchCtl.matchCount() == 1 && IsWindowEnabled(g_mainWindow);
+        // (2) A3b：输入 "FOO"（同匹配集、字节异于选区文本 "foo"）→ Enter 首跳
+        //     定位 [0,3) → Enter 推进到非首匹配 idx 1 [4,7) → 焦点回编辑器 →
+        //     Ctrl+H：选区 == 当前匹配 → 不覆盖查找串、焦点回替换框
+        SearchSelftestTypePattern(edit, L"FOO");
+        SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);  // 首跳定位（idx 0 → [0,3)）
+        SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);  // 推进（idx 1 → [4,7)）
+        ok = ok && g_searchCtl.currentIndex() == 1 &&
+             static_cast<int>(SendMessageW(s, SCI_GETSELECTIONSTART, 0, 0)) == 4 &&
+             static_cast<int>(SendMessageW(s, SCI_GETSELECTIONEND, 0, 0)) == 7;
+        SetFocus(s);
+        RouteCommand(ui::Command::ReplaceDialog);
+        GetWindowTextW(edit, buf, 32);
+        ok = ok && wcscmp(buf, L"FOO") == 0 &&
+             g_searchCtl.params().pattern == "FOO" &&
+             GetFocus() == g_searchDialog.replaceEditForTest() &&
+             CountThreadWindowsOfClass(kSearchDialogWinClass) == 1;
+        g_stSchRefocus = ok;
+        g_searchDetail += L"[m11] text=\"" + std::wstring(buf) + L"\" count=" +
+                          std::to_wstring(g_searchCtl.matchCount()) + L" focusReplace=" +
+                          std::to_wstring(GetFocus() == g_searchDialog.replaceEditForTest() ? 1 : 0) +
+                          L"\n";
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 14) {
+        g_searchStage = 15;
+        // —— TC-M12：编辑器焦点 F3 跳转并刷新状态行（主循环全局快捷键照常）——
+        HWND s = g_editors.activeWindow();
+        g_searchCtl.setPattern("foo");  // 3 处；索引归 0
+        g_searchDialog.syncPatternInput(L"foo");
+        const auto selStart = [s] {
+            return static_cast<int>(SendMessageW(s, SCI_GETSELECTIONSTART, 0, 0));
+        };
+        const auto selEnd = [s] {
+            return static_cast<int>(SendMessageW(s, SCI_GETSELECTIONEND, 0, 0));
+        };
+        bool ok = g_searchCtl.matchCount() == 3 &&
+                  g_searchDialog.statusTextForTest() == L"第 1 个 / 共 3 个";
+        {
+            ScopedModifierState noMod(false);  // Ctrl/Shift 抬起（仅本线程键状态）
+            SetFocus(s);                       // 焦点回编辑器（非模态：对话框仍打开）
+            // 首跳：全新会话选区不在当前匹配 → 定位当前匹配（不推进）
+            ok = ok && DispatchKeyLikeMainLoop(s, VK_F3) &&  // 编辑器焦点：被主循环消费
+                 g_searchCtl.currentIndex() == 0 && selStart() == 0 && selEnd() == 3 &&
+                 g_searchDialog.statusTextForTest() == L"第 1 个 / 共 3 个";
+            ok = ok && DispatchKeyLikeMainLoop(s, VK_F3) &&
+                 g_searchCtl.currentIndex() == 1 && selStart() == 4 && selEnd() == 7 &&  // 第 2 处 "foo" @4
+                 g_searchDialog.statusTextForTest() == L"第 2 个 / 共 3 个";
+        }
+        g_stSchEditorF3 = ok;
+        g_searchDetail += L"[m12] idx=" + std::to_wstring(g_searchCtl.currentIndex()) +
+                          L" sel=" + std::to_wstring(selStart()) + L"," +
+                          std::to_wstring(selEnd()) + L" status=\"" +
+                          g_searchDialog.statusTextForTest() + L"\"\n";
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 15) {
+        g_searchStage = 16;
+        // —— TC-M13：切换标签 → 计数按新文档重算、新编辑器有高亮 ——
+        core::Document* doc1 = g_docManager.activeDocument();
+        HWND s1 = g_editors.activeWindow();
+        g_docManager.newDocument();  // 新建即激活（空文档 → 无匹配）
+        core::Document* doc2 = g_docManager.activeDocument();
+        HWND s2 = g_editors.activeWindow();
+        const auto ind = [](HWND sci, int pos) {
+            return static_cast<int>(SendMessageW(sci, SCI_INDICATORVALUEAT,
+                                                 editor::kIndicatorSearchMatch, pos));
+        };
+        bool ok = g_searchDialog.active() && doc2 != doc1 && s2 != nullptr && s2 != s1 &&
+                  IsWindowEnabled(g_mainWindow) && g_searchCtl.matchCount() == 0 &&
+                  g_searchDialog.statusTextForTest() == L"无匹配" && ind(s2, 0) == 0;
+        doc2->setContent("foo\nfoo\n");  // 新文档内容 → 重算 2 处 + 高亮落在新编辑器
+        ok = ok && g_searchCtl.matchCount() == 2 && ind(s2, 0) == 1 && ind(s2, 4) == 1;
+        g_docManager.setActiveDocument(doc1);  // 切回：重算 3 处 + 高亮回原编辑器
+        ok = ok && g_editors.activeWindow() == s1 && g_searchCtl.matchCount() == 3 &&
+             ind(s1, 0) == 1 && g_searchDialog.active();
+        g_stSchTabSwitch = ok;
+        g_searchDetail += L"[m13] count=" + std::to_wstring(g_searchCtl.matchCount()) +
+                          L" indS1=" + std::to_wstring(ind(s1, 0)) + L"\n";
+        g_docManager.closeDocument(doc2);  // 干净文档直接关（doc1 仍活动）
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 16) {
+        g_searchStage = 17;
+        // —— TC-M14：编辑器 Ctrl+D 得 2 选区 → 对话框 Enter → 收敛单选区、状态栏光标数 ——
+        HWND s = g_editors.activeWindow();  // doc1："foo foo abc foo\nbar\n"
+        const auto selCount = [s] {
+            return static_cast<int>(SendMessageW(s, SCI_GETSELECTIONS, 0, 0));
+        };
+        SendMessageW(s, SCI_SETSEL, 0, 0);
+        g_multiCursor.testKeyDown(s, 'D', true, false, false);  // 选词 "foo"
+        g_multiCursor.testKeyDown(s, 'D', true, false, false);  // 追加下一个 → 2 选区
+        bool ok = selCount() == 2 && g_searchDialog.active() &&
+                  g_statusBar.data().cursorCount == 2;
+        // 对话框 Enter（查找框焦点路径）：查找下一个 → 原生 SCI_SETSEL 收敛为单匹配。
+        // SCN_UPDATEUI 为 Scintilla 空闲排队通知，状态栏刷新经主循环消化——泵到
+        // 状态栏光标数更新为止
+        SendMessageW(g_searchDialog.findEditForTest(), WM_KEYDOWN, VK_RETURN, 0);
+        const int cursorCountBeforePump = g_statusBar.data().cursorCount;
+        const bool statusBarUpdated = PumpUntil([] { return g_statusBar.data().cursorCount == 1; }, 2000);
+        ok = ok && selCount() == 1 && g_searchDialog.active() && IsWindow(g_mainWindow) &&
+             SendMessageW(s, SCI_GETSELECTIONS, 0, 0) == 1 && statusBarUpdated;
+        g_searchDetail += L"[m14-prepump] cursorCount=" + std::to_wstring(cursorCountBeforePump) +
+                          L" updated=" + std::to_wstring(statusBarUpdated ? 1 : 0) + L"\n";
+        g_stSchMultiConv = ok;
+        g_searchDetail += L"[m14] sels=" + std::to_wstring(selCount()) + L" cursorCount=" +
+                          std::to_wstring(g_statusBar.data().cursorCount) + L"\n";
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 17) {
+        g_searchStage = 18;
+        // —— TC-M22：关闭全部文档 → 对话框仍打开、状态行「无匹配」、操作查找框
+        //    不崩溃、Esc 后焦点回主窗口 ——
+        for (core::Document* d : g_docManager.documents()) {
+            g_docManager.closeDocument(d);  // 直调 manager（非模态：无 UI 关闭路径）
+        }
+        HWND dlg = g_searchDialog.dialogWindowForTest();
+        HWND edit = g_searchDialog.findEditForTest();
+        bool ok = g_docManager.documentCount() == 0 && g_editors.activeWindow() == nullptr &&
+                  g_searchDialog.active() && dlg != nullptr && IsWindow(dlg) &&
+                  IsWindowEnabled(g_mainWindow) && g_searchCtl.matchCount() == 0 &&
+                  g_searchDialog.statusTextForTest() == L"无匹配";
+        // 操作查找框与控件（无文档：控制器重绑为空，不得崩溃）
+        SearchSelftestTypePattern(edit, L"foo");
+        SearchSelftestClick(dlg, g_searchDialog.buttonRectForTest(
+                                     ui::searchdialog_metrics::ButtonFindNext));
+        // 复选点击两次（开 → 关：覆盖控件操作且不改变选项状态，供后续阶段沿用）
+        SearchSelftestClick(dlg, g_searchDialog.checkBoxRectForTest(
+                                     ui::searchdialog_metrics::CheckCase));
+        SearchSelftestClick(dlg, g_searchDialog.checkBoxRectForTest(
+                                     ui::searchdialog_metrics::CheckCase));
+        ok = ok && g_searchDialog.statusTextForTest() == L"无匹配" &&
+             g_searchDialog.active() && IsWindow(dlg) && IsWindow(g_mainWindow);
+        // Esc 发到查找框 EDIT（真实路径：EDIT 子类化内同步关闭）
+        SendMessageW(edit, WM_KEYDOWN, VK_ESCAPE, 0);
+        ok = ok && !g_searchDialog.active() && IsWindow(g_mainWindow) &&
+             GetFocus() == g_mainWindow &&  // 无编辑器 → 焦点回主窗口
+             CountThreadWindowsOfClass(kSearchDialogWinClass) == 0;
+        g_stSchNoDocs = ok;
+        g_searchDetail += L"[m22] activeAfterClose=" +
+                          std::to_wstring(g_searchDialog.active() ? 1 : 0) + L" focusMain=" +
+                          std::to_wstring(GetFocus() == g_mainWindow ? 1 : 0) + L"\n";
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 18) {
+        g_searchStage = 19;
+        // —— TC-M24：键盘归属（A6）——
+        g_docManager.newDocument();
+        core::Document* doc = g_docManager.activeDocument();
+        doc->setContent("foo foo foo\n");
+        HWND s = g_editors.activeWindow();
+        g_searchCtl.setPattern("foo");  // 3 处
+        SendMessageW(s, SCI_SETSEL, 0, 0);
+        RouteCommand(ui::Command::FindDialog);
+        HWND edit = g_searchDialog.findEditForTest();
+        wchar_t buf[32] = {};
+        const auto selStart = [s] {
+            return static_cast<int>(SendMessageW(s, SCI_GETSELECTIONSTART, 0, 0));
+        };
+        const auto selEnd = [s] {
+            return static_cast<int>(SendMessageW(s, SCI_GETSELECTIONEND, 0, 0));
+        };
+        const auto textIs = [&](const wchar_t* expected) {
+            wchar_t cur[32] = {};
+            GetWindowTextW(edit, cur, 32);
+            return wcscmp(cur, expected) == 0;
+        };
+        const bool ok0 = g_searchDialog.active() && g_searchCtl.matchCount() == 3 &&
+                         g_docManager.documentCount() == 1;
+        bool a1 = false, a2 = false, b = false, c = false, d = false;
+        std::wstring trace;
+        {
+            ScopedModifierState noMod(false);
+            // (a) 焦点在对话框内：F3 → 主循环不处理（A6）→ 对话框自身跳转恰一次
+            SetFocus(edit);
+            const bool consumed1 = DispatchKeyLikeMainLoop(edit, VK_F3);
+            a1 = !consumed1 && g_searchCtl.currentIndex() == 0 && selStart() == 0;  // 首跳 → 首个匹配
+            const bool consumed2 = DispatchKeyLikeMainLoop(edit, VK_F3);
+            a2 = !consumed2 && g_searchCtl.currentIndex() == 1 && selStart() == 4;  // 推进一步 = 恰一次
+            trace += L"(a) c1=" + std::to_wstring(consumed1 ? 1 : 0) + L" idx=" +
+                     std::to_wstring(g_searchCtl.currentIndex()) + L" c2=" +
+                     std::to_wstring(consumed2 ? 1 : 0) + L"\n";
+        }
+        {
+            ScopedModifierState ctrlDown(true);
+            SetFocus(edit);
+            // (b) 焦点在对话框内：Ctrl+N → 主循环不处理 → 不建新文档
+            const bool consumedN = DispatchKeyLikeMainLoop(edit, 'N');
+            b = !consumedN && g_docManager.documentCount() == 1 && g_searchDialog.active();
+            trace += L"(b) cN=" + std::to_wstring(consumedN ? 1 : 0) + L" docs=" +
+                     std::to_wstring(g_docManager.documentCount()) + L"\n";
+        }
+        {
+            ScopedModifierState noMod(false);
+            // (c) 焦点在编辑器：F3 照常由主循环处理（SearchJumpGlobal 跳转）
+            SetFocus(s);
+            const bool consumed3 = DispatchKeyLikeMainLoop(s, VK_F3);
+            c = consumed3 && g_searchCtl.currentIndex() == 2 && selStart() == 8;
+            trace += L"(c) c3=" + std::to_wstring(consumed3 ? 1 : 0) + L" idx=" +
+                     std::to_wstring(g_searchCtl.currentIndex()) + L" sel=" +
+                     std::to_wstring(selStart()) + L"\n";
+        }
+        {
+            // (d) A3b 显式非巧合结构（覆盖点分工：A3 = TC-M11 (1)；A3c = TC-M31）：
+            // 焦点在编辑器、选区停在非首匹配、查找框为字节不同的同义串 → Ctrl+F
+            // 不覆盖。输入 "FOO"（大小写不敏感 → 匹配集不变、索引复位）→ F3 首跳
+            // 定位 [0,3) → 再 F3 推进到非首匹配 idx 1 [4,7) → Ctrl+F：选区 ==
+            // 当前匹配 → 不覆盖（判据退化成「与首匹配比较」或字面比较时此处即红）
+            SearchSelftestTypePattern(edit, L"FOO");
+            const bool typed = textIs(L"FOO");
+            ScopedModifierState noMod(false);
+            SetFocus(s);
+            const bool consumed4 = DispatchKeyLikeMainLoop(s, VK_F3);   // 首跳定位 [0,3)
+            const bool consumed4b = DispatchKeyLikeMainLoop(s, VK_F3);  // 推进 idx 1 → [4,7)
+            const bool onMatch = selStart() == 4 && selEnd() == 7;
+            ScopedModifierState ctrlDown(true);
+            const bool consumed5 = DispatchKeyLikeMainLoop(s, 'F');
+            d = typed && consumed4 && consumed4b && onMatch && consumed5 &&
+                textIs(L"FOO") &&  // 未被覆盖
+                GetFocus() == edit && g_searchCtl.params().pattern == "FOO" &&
+                CountThreadWindowsOfClass(kSearchDialogWinClass) == 1;
+            trace += L"(d) typed=" + std::to_wstring(typed ? 1 : 0) + L" c4=" +
+                     std::to_wstring(consumed4 ? 1 : 0) + L" c4b=" +
+                     std::to_wstring(consumed4b ? 1 : 0) + L" onMatch=" +
+                     std::to_wstring(onMatch ? 1 : 0) + L" c5=" +
+                     std::to_wstring(consumed5 ? 1 : 0) + L" pattern=" +
+                     core::utf8ToWide(g_searchCtl.params().pattern) + L"\n";
+        }
+        const bool ok = ok0 && a1 && a2 && b && c && d;
+        g_stSchKeyOwner = ok;
+        g_searchDetail += L"[m24] ok0=" + std::to_wstring(ok0 ? 1 : 0) + L" a1=" +
+                          std::to_wstring(a1 ? 1 : 0) + L" a2=" + std::to_wstring(a2 ? 1 : 0) +
+                          L" b=" + std::to_wstring(b ? 1 : 0) + L" c=" +
+                          std::to_wstring(c ? 1 : 0) + L" d=" + std::to_wstring(d ? 1 : 0) +
+                          L"\n" + trace;
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 19) {
+        g_searchStage = 20;
+        // —— TC-S04：选区同文高亮整词/子串口径（indicator 10）——
+        // SCN_UPDATEUI 为空闲/绘制通知：SCI_SETSEL 后泵一拍让 selChanged →
+        // SelectionHighlighter::refresh 走完再采样（下同）
+        if (g_searchDialog.active()) {
+            SendMessageW(g_searchDialog.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+        }
+        for (core::Document* d : g_docManager.documents()) {
+            g_docManager.closeDocument(d);  // 直调 manager（收场上场景）
+        }
+        g_docManager.newDocument();
+        core::Document* doc = g_docManager.activeDocument();
+        doc->setContent(kSearchContent);
+        HWND s = g_editors.activeWindow();
+        const auto ind10 = [s](int pos) {
+            return static_cast<int>(SendMessageW(s, SCI_INDICATORVALUEAT,
+                                                 editor::kIndicatorSelectionOccurrence, pos));
+        };
+        const auto pump = [](DWORD ms = 60) { PumpUntil([] { return false; }, ms); };
+        bool ok = s != nullptr;
+        // (a) 选中整词 "foo"（0..3）：整词出现 0/8/16 ==1；foofoo 内 24/27、
+        //     abc@4 非出现 ==0（不区分大小写全字口径，TC-S01 同源）
+        SendMessageW(s, SCI_SETSEL, 0, 3);
+        pump();
+        ok = ok && ind10(0) == 1 && ind10(8) == 1 && ind10(16) == 1 &&
+             ind10(24) == 0 && ind10(27) == 0 && ind10(4) == 0 &&
+             g_selectionHighlighter.matchCount() == 3;
+        // (b) 选中 "oo"（1..3，部分单词）→ 子串口径：1/9/17/25/28 ==1
+        SendMessageW(s, SCI_SETSEL, 1, 3);
+        pump();
+        ok = ok && ind10(1) == 1 && ind10(9) == 1 && ind10(17) == 1 &&
+             ind10(25) == 1 && ind10(28) == 1 &&
+             g_selectionHighlighter.matchCount() == 5;
+        // (c) 取消选区 → 全 0
+        SendMessageW(s, SCI_SETSEL, 0, 0);
+        pump();
+        ok = ok && ind10(0) == 0 && ind10(1) == 0 && ind10(8) == 0 &&
+             ind10(16) == 0 && ind10(28) == 0;
+        g_stSelHlWordSub = ok;
+        g_searchDetail += L"[s04] word3=" +
+                          std::to_wstring(g_selectionHighlighter.matchCount()) +
+                          L" ok=" + std::to_wstring(ok ? 1 : 0) + L"\n";
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 20) {
+        g_searchStage = 21;
+        // —— TC-S05：多光标不高亮、Esc 收缩恢复；TC-S06：查找对话框挂起/恢复 ——
+        HWND s = g_editors.activeWindow();  // 上一阶段文档（kSearchContent）
+        const auto ind10 = [s](int pos) {
+            return static_cast<int>(SendMessageW(s, SCI_INDICATORVALUEAT,
+                                                 editor::kIndicatorSelectionOccurrence, pos));
+        };
+        const auto pump = [](DWORD ms = 60) { PumpUntil([] { return false; }, ms); };
+        bool ok = s != nullptr;
+        // 基线：单光标（无选区）→ Ctrl+D 选词 + 追加下一个 → 2 选区
+        SendMessageW(s, SCI_SETSEL, 0, 0);
+        pump();
+        {
+            ScopedModifierState noMod(false);
+            g_multiCursor.testKeyDown(s, 'D', true, false, false);  // 选词 "foo" (0,3)
+            g_multiCursor.testKeyDown(s, 'D', true, false, false);  // 追加 (8,11)
+        }
+        pump();
+        const int selsAfterD = static_cast<int>(SendMessageW(s, SCI_GETSELECTIONS, 0, 0));
+        const int i0a = ind10(0), i8a = ind10(8), i16a = ind10(16);
+        ok = ok && selsAfterD == 2 && i0a == 0 && i8a == 0 && i16a == 0;  // 多光标不高亮
+        // Esc 收缩：保留最末选区 (8,11)——主选区端点不变、集合数 2→1（scintillaedit
+        // 的 selChanged 判定含集合数），恢复单选区同文高亮
+        {
+            ScopedModifierState noMod(false);
+            g_multiCursor.testKeyDown(s, VK_ESCAPE, false, false, false);
+        }
+        pump();
+        const int selsAfterEsc = static_cast<int>(SendMessageW(s, SCI_GETSELECTIONS, 0, 0));
+        const int escSelS = static_cast<int>(SendMessageW(s, SCI_GETSELECTIONSTART, 0, 0));
+        const int escSelE = static_cast<int>(SendMessageW(s, SCI_GETSELECTIONEND, 0, 0));
+        const int i0b = ind10(0), i8b = ind10(8), i16b = ind10(16);
+        const int mc5 = g_selectionHighlighter.matchCount();
+        const bool sk5 = g_selectionHighlighter.skipped();
+        const bool ov5 = g_selectionHighlighter.overflowed();
+        ok = ok && selsAfterEsc == 1 && i0b == 1 && i8b == 1 && i16b == 1 && mc5 == 3;
+        g_stSelHlMultiCur = ok;
+        g_searchDetail += L"[s05] selsD=" + std::to_wstring(selsAfterD) +
+                          L" i0a=" + std::to_wstring(i0a) + L" i8a=" + std::to_wstring(i8a) +
+                          L" i16a=" + std::to_wstring(i16a) +
+                          L" selsEsc=" + std::to_wstring(selsAfterEsc) +
+                          L" sel=" + std::to_wstring(escSelS) + L"," +
+                          std::to_wstring(escSelE) +
+                          L" i0b=" + std::to_wstring(i0b) + L" i8b=" + std::to_wstring(i8b) +
+                          L" i16b=" + std::to_wstring(i16b) + L" mc=" + std::to_wstring(mc5) +
+                          L" sk=" + std::to_wstring(sk5 ? 1 : 0) +
+                          L" ov=" + std::to_wstring(ov5 ? 1 : 0) +
+                          L" ok=" + std::to_wstring(g_stSelHlMultiCur ? 1 : 0) + L"\n";
+        // TC-S06：查找对话框打开（A3 挂起）→ indicator 10 全 0；Esc 关闭 → 恢复
+        RouteCommand(ui::Command::FindDialog);  // 非模态：立即返回
+        pump();
+        bool ok6 = g_searchDialog.active() && IsWindowEnabled(g_mainWindow) &&
+                   ind10(0) == 0 && ind10(8) == 0 && ind10(16) == 0;
+        SendMessageW(g_searchDialog.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+        pump();
+        ok6 = ok6 && !g_searchDialog.active() &&
+              ind10(0) == 1 && ind10(8) == 1 && ind10(16) == 1;
+        g_stSelHlSuspend = ok6;
+        g_searchDetail += L"[s06] ok=" + std::to_wstring(ok6 ? 1 : 0) + L"\n";
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 21) {
+        g_searchStage = 22;
+        // —— TC-S07：键入/撤销/重做高亮跟随；高亮本身不动 modified/canUndo ——
+        for (core::Document* d : g_docManager.documents()) {
+            g_docManager.closeDocument(d);
+        }
+        g_docManager.newDocument();
+        core::Document* doc = g_docManager.activeDocument();
+        doc->setContent(kSearchContent);
+        HWND s = g_editors.activeWindow();
+        const auto ind10 = [s](int pos) {
+            return static_cast<int>(SendMessageW(s, SCI_INDICATORVALUEAT,
+                                                 editor::kIndicatorSelectionOccurrence, pos));
+        };
+        const auto pump = [](DWORD ms = 60) { PumpUntil([] { return false; }, ms); };
+        const auto modified = [s] {
+            return SendMessageW(s, SCI_GETMODIFY, 0, 0) != 0;
+        };
+        const auto canUndo = [s] { return SendMessageW(s, SCI_CANUNDO, 0, 0) != 0; };
+        bool ok = s != nullptr;
+        SendMessageW(s, SCI_SETSEL, 0, 0);
+        pump();
+        const bool modBefore = modified();   // 装载态（SETSAVEPOINT → false）
+        const bool undoBefore = canUndo();
+        // 选整词 foo → 3 处高亮；选区移动（16..19 同词）→ 高亮跟随；
+        // 高亮仅经 indicator 绘制：modified/canUndo 前后一致
+        SendMessageW(s, SCI_SETSEL, 0, 3);
+        pump();
+        const int i0a7 = ind10(0), i8a7 = ind10(8), i16a7 = ind10(16);
+        const bool ma7 = modified(), ua7 = canUndo();
+        ok = ok && i0a7 == 1 && i8a7 == 1 && i16a7 == 1 &&
+             ma7 == modBefore && ua7 == undoBefore;
+        SendMessageW(s, SCI_SETSEL, 16, 19);
+        pump();
+        const int i0b7 = ind10(0), i8b7 = ind10(8), i16b7 = ind10(16);
+        ok = ok && i0b7 == 1 && i8b7 == 1 && i16b7 == 1 &&
+             modified() == modBefore && canUndo() == undoBefore;
+        // 键入 X（真实 WM_CHAR）替换 16..19 的 "foo"：光标落在替换处（零宽选区
+        // → 高亮清除，selectionOccurrences 对空白选区 skip）；modified/canUndo
+        // 翻转是编辑本身的效果（非高亮所致）
+        SendMessageW(s, WM_CHAR, 'X', 0);
+        pump();
+        const int i0c7 = ind10(0), i8c7 = ind10(8), i16c7 = ind10(16);
+        const int mc7c = g_selectionHighlighter.matchCount();
+        const bool mod7c = modified(), undo7c = canUndo();
+        ok = ok && i16c7 == 0 && i0c7 == 0 && i8c7 == 0 &&
+             mod7c && undo7c && mc7c == 0;
+        // 撤销 → 内容与（非空）选区恢复 (16,19) → 高亮恢复 3 处；重做 → X 回来、
+        // 选区回零宽 (19,19) → 高亮再清除（跟随语义的两向覆盖）
+        SendMessageW(s, SCI_UNDO, 0, 0);
+        pump();
+        const int i0d7 = ind10(0), i8d7 = ind10(8), i16d7 = ind10(16);
+        const int mc7d = g_selectionHighlighter.matchCount();
+        ok = ok && i0d7 == 1 && i8d7 == 1 && i16d7 == 1 && mc7d == 3;
+        SendMessageW(s, SCI_REDO, 0, 0);
+        pump();
+        const int i0e7 = ind10(0), i8e7 = ind10(8), i16e7 = ind10(16);
+        const int mc7e = g_selectionHighlighter.matchCount();
+        ok = ok && i16e7 == 0 && i0e7 == 0 && i8e7 == 0 && mc7e == 0;
+        g_stSelHlEditUndo = ok;
+        g_searchDetail += L"[s07] a=" + std::to_wstring(i0a7) + std::to_wstring(i8a7) +
+                          std::to_wstring(i16a7) + L" m=" + std::to_wstring(ma7 ? 1 : 0) +
+                          std::to_wstring(ua7 ? 1 : 0) +
+                          L" b=" + std::to_wstring(i0b7) + std::to_wstring(i8b7) +
+                          std::to_wstring(i16b7) +
+                          L" c=" + std::to_wstring(i0c7) + std::to_wstring(i8c7) +
+                          std::to_wstring(i16c7) + L" mc=" + std::to_wstring(mc7c) +
+                          L" mu=" + std::to_wstring(mod7c ? 1 : 0) +
+                          std::to_wstring(undo7c ? 1 : 0) +
+                          L" d=" + std::to_wstring(i0d7) + std::to_wstring(i8d7) +
+                          std::to_wstring(i16d7) + L" mc=" + std::to_wstring(mc7d) +
+                          L" e=" + std::to_wstring(i0e7) + std::to_wstring(i8e7) +
+                          std::to_wstring(i16e7) + L" mc=" + std::to_wstring(mc7e) +
+                          L" mod0=" + std::to_wstring(modBefore ? 1 : 0) +
+                          L" undo0=" + std::to_wstring(undoBefore ? 1 : 0) +
+                          L" ok=" + std::to_wstring(ok ? 1 : 0) + L"\n";
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 22) {
+        g_searchStage = 23;
+        // —— TC-S08：两个文档各自选区 → 切换标签后各自高亮一致 ——
+        for (core::Document* d : g_docManager.documents()) {
+            g_docManager.closeDocument(d);
+        }
+        g_docManager.newDocument();
+        core::Document* doc1 = g_docManager.activeDocument();
+        doc1->setContent(kSearchContent);
+        HWND s1 = g_editors.windowForTest(doc1);
+        SendMessageW(s1, SCI_SETSEL, 0, 3);  // doc1 选 "foo"（3 处整词）
+        g_docManager.newDocument();
+        core::Document* doc2 = g_docManager.activeDocument();
+        doc2->setContent("foo\nfoo bar\n");
+        HWND s2 = g_editors.windowForTest(doc2);
+        SendMessageW(s2, SCI_SETSEL, 0, 3);  // doc2 选 "foo"（0/4 两处整词）
+        const auto indOn = [](HWND w, int pos) {
+            return static_cast<int>(SendMessageW(w, SCI_INDICATORVALUEAT,
+                                                 editor::kIndicatorSelectionOccurrence, pos));
+        };
+        const auto pump = [](DWORD ms = 60) { PumpUntil([] { return false; }, ms); };
+        pump();
+        // 采样点 8 = "foo bar" 的 'b'（匹配 run [4,7) 外；INDICATORVALUEAT 对
+        // run 内任意位置均返回 1，采样点须避开区间）
+        bool ok = s1 && s2 && indOn(s2, 0) == 1 && indOn(s2, 4) == 1 && indOn(s2, 8) == 0;
+        const int d2a = indOn(s2, 0), d2b = indOn(s2, 4), d2c = indOn(s2, 8);
+        // 切回 doc1：bind 重绑内 refresh 恢复（新实例选区不变、无 selChanged 事件）
+        g_docManager.setActiveDocument(doc1);
+        pump();
+        const bool activeIsS1 = g_editors.activeWindow() == s1;
+        const int d1a = indOn(s1, 0), d1b = indOn(s1, 8), d1c = indOn(s1, 16), d1d = indOn(s1, 24);
+        ok = ok && activeIsS1 && d1a == 1 && d1b == 1 && d1c == 1 && d1d == 0;
+        // 再切 doc2：两处恢复一致
+        g_docManager.setActiveDocument(doc2);
+        pump();
+        const bool activeIsS2 = g_editors.activeWindow() == s2;
+        const int e2a = indOn(s2, 0), e2b = indOn(s2, 4), e2c = indOn(s2, 8);
+        ok = ok && activeIsS2 && e2a == 1 && e2b == 1 && e2c == 0;
+        g_stSelHlTabSwitch = ok;
+        g_searchDetail += L"[s08] d2=" + std::to_wstring(d2a) + std::to_wstring(d2b) +
+                          std::to_wstring(d2c) + L" actS1=" +
+                          std::to_wstring(activeIsS1 ? 1 : 0) +
+                          L" d1=" + std::to_wstring(d1a) + std::to_wstring(d1b) +
+                          std::to_wstring(d1c) + std::to_wstring(d1d) + L" actS2=" +
+                          std::to_wstring(activeIsS2 ? 1 : 0) +
+                          L" e2=" + std::to_wstring(e2a) + std::to_wstring(e2b) +
+                          std::to_wstring(e2c) +
+                          L" ok=" + std::to_wstring(ok ? 1 : 0) + L"\n";
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 23) {
+        g_searchStage = 24;
+        // —— TC-S09（含 A7/A8 扩展）：均计一次完整 refresh()（扫描 + 清 + 绘制）——
+        //   (1) 溢出提前终止：1 MB "line foo bar\n" 选 "foo"（~80K 处 > 10000 → 截断不绘制）≤ 8ms
+        //   (2) 非溢出全量扫描 + 绘制：1 MB、~500 处整词匹配（≤ 2000 绘制上限，全部绘制）≤ 8ms
+        //   (2b) 绘制上限（A8）：~5000 处 > kMaxDrawOccurrences 2000 → 不绘制（indicator 10 全 0）≤ 8ms
+        //   (3) 病态输入：1 MB 单字符游程 + '\n'，选末尾 200 字节（旧算法 O(n×m) 206~487ms）≤ 50ms
+        for (core::Document* d : g_docManager.documents()) {
+            g_docManager.closeDocument(d);
+        }
+        g_docManager.newDocument();
+        constexpr std::size_t k1MB = static_cast<std::size_t>(1024) * 1024;
+        const auto ind10 = [](HWND s, int pos) {
+            return static_cast<int>(SendMessageW(s, SCI_INDICATORVALUEAT,
+                                                 editor::kIndicatorSelectionOccurrence, pos));
+        };
+        // QPC 计时：按当前选区做一次完整 refresh（扫描 + 清 + 重绘），返回毫秒
+        const auto timeRefresh = [] {
+            LARGE_INTEGER freq{}, t0{}, t1{};
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&t0);
+            g_selectionHighlighter.refresh();
+            QueryPerformanceCounter(&t1);
+            return static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                   static_cast<double>(freq.QuadPart);
+        };
+        // (1) 溢出提前终止路径
+        const std::string unit = "line foo bar\n";  // 13B；foo 在行内 5..8
+        std::string big;
+        big.reserve(k1MB + unit.size());
+        while (big.size() < k1MB) {
+            big += unit;
+        }
+        core::Document* doc = g_docManager.activeDocument();
+        doc->setContent(big);
+        HWND s = g_editors.activeWindow();
+        SendMessageW(s, SCI_SETSEL, 5, 8);  // 选 "foo"
+        PumpUntil([] { return false; }, 60);  // 常规链路先收敛（高亮/清场走完）
+        const double ms1 = timeRefresh();
+        // 匹配数远超 10000 → 溢出防护不绘制（A3）；时限口径按需求 ≤ 8ms
+        const bool overflow1 = g_selectionHighlighter.overflowed();
+        const bool ok1 = ms1 <= 8.0 && overflow1 &&
+                         !g_selectionHighlighter.skipped() && ind10(s, 5) == 0;
+        g_stSelHlPerf1MB = ok1;
+        const int matches1 = g_selectionHighlighter.matchCount();
+        // (2) 非溢出全量扫描 + 绘制：单元 ~2KB 含 1 处 "foo"（整词）→ ~500 处（≤ 2000
+        //     绘制上限，全部绘制）；(2b) 另测一组 ~5000 处（A8）：超 kMaxDrawOccurrences
+        //     2000 → 断言不绘制（indicator 10 全 0）且 refresh ≤ 8ms。Scintilla
+        //     INDICATORFILLRANGE 逐段插入为 O(k²)，数千段时绘制本身即超 8ms，
+        //     与扫描算法无关——查找高亮同受此约束
+        const auto measureFull = [&](const std::string& unit) {
+            struct FullTiming {
+                double refreshMs = 0;
+                double scanMs = 0;
+                int matches = 0;
+                int bytes = 0;
+                int fooAt = 0;
+                bool indicatorsOk = false;
+                HWND s = nullptr;
+            } t;
+            std::string content;
+            content.reserve(k1MB + unit.size());
+            while (content.size() < k1MB) {
+                content += unit;
+            }
+            doc->setContent(content);
+            t.s = g_editors.activeWindow();
+            t.fooAt = static_cast<int>(unit.find("foo"));
+            SendMessageW(t.s, SCI_SETSEL, t.fooAt, t.fooAt + 3);  // 选 "foo"
+            PumpUntil([] { return false; }, 60);
+            t.refreshMs = timeRefresh();
+            t.matches = g_selectionHighlighter.matchCount();
+            t.indicatorsOk = !g_selectionHighlighter.overflowed() &&
+                             !g_selectionHighlighter.skipped() &&
+                             ind10(t.s, t.fooAt) == 1 &&
+                             ind10(t.s, t.fooAt + static_cast<int>(unit.size())) == 1 &&
+                             ind10(t.s, 0) == 0;  // "line" 起始处非匹配
+            // 纯扫描计时（同内容同选区，对照：refresh − scan ≈ 清 + 绘制）
+            LARGE_INTEGER freq{}, t0{}, t1{};
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&t0);
+            const core::SelectionOccurrenceResult r =
+                core::selectionOccurrences(content, t.fooAt, t.fooAt + 3);
+            QueryPerformanceCounter(&t1);
+            t.scanMs = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                       static_cast<double>(freq.QuadPart);
+            t.bytes = static_cast<int>(content.size());
+            if (static_cast<int>(r.matches.size()) != t.matches) t.indicatorsOk = false;
+            return t;
+        };
+        const auto full500 = measureFull("line " + std::string(2000, 'x') + " foo bar\n");  // ~2017B/单元
+        const bool ok2 = full500.refreshMs <= 8.0 && full500.matches > 400 &&
+                         full500.matches < core::kMaxMatches && full500.indicatorsOk;
+        g_stSelHlPerfFull = ok2;
+        const auto full5000 = measureFull("line " + std::string(190, 'x') + " foo bar\n");  // ~209B/单元（A8 绘制上限）
+        s = full5000.s;
+        const bool capped5000 = g_selectionHighlighter.drawCapped();
+        const bool indFoo5000Zero = ind10(s, full5000.fooAt) == 0;
+        const bool indMid5000Zero = ind10(s, full5000.fooAt + 3) == 0;
+        const bool indZero5000 = ind10(s, 0) == 0;
+        const bool ok2b = full5000.refreshMs <= 8.0 && full5000.matches > editor::kMaxDrawOccurrences &&
+                          capped5000 && indFoo5000Zero && indMid5000Zero && indZero5000;
+        g_stSelHlPerfCapDraw = ok2b;
+        // (3) 病态输入：'a'×(1MB-1) + '\n'，选末尾 200 字节 'a'×199+'\n'
+        //    （旧逐位置整窗比较每个位置都比到末字节才失败；A6 稀疏端定位键取 '\n'，仅一个候选）
+        std::string patho(static_cast<std::size_t>(k1MB) - 1, 'a');
+        patho.push_back('\n');
+        doc->setContent(patho);
+        s = g_editors.activeWindow();
+        const int pStart = static_cast<int>(patho.size()) - 200;
+        SendMessageW(s, SCI_SETSEL, pStart, pStart + 200);
+        PumpUntil([] { return false; }, 60);
+        const double ms3 = timeRefresh();
+        const int matches3 = g_selectionHighlighter.matchCount();
+        const bool ok3 = ms3 <= 50.0 && !g_selectionHighlighter.overflowed() &&
+                         !g_selectionHighlighter.skipped() && matches3 == 1 &&
+                         ind10(s, pStart) == 1 && ind10(s, 0) == 0;
+        g_stSelHlPerfPatho = ok3;
+        wchar_t buf[320];
+        swprintf_s(buf, L"[s09] (1) overflow: refreshMs=%.3f matches=%d overflow=%d ok=%d\n",
+                   ms1, matches1, overflow1 ? 1 : 0, ok1 ? 1 : 0);
+        g_searchDetail += buf;
+        swprintf_s(buf, L"[s09] (2) fullScan+draw ~500 matches: refreshMs=%.3f scanMs=%.3f drawMs~=%.3f matches=%d bytes=%d ok=%d\n",
+                   full500.refreshMs, full500.scanMs, full500.refreshMs - full500.scanMs,
+                   full500.matches, full500.bytes, ok2 ? 1 : 0);
+        g_searchDetail += buf;
+        swprintf_s(buf, L"[s09] (2b) draw-cap ~5000 matches (A8): refreshMs=%.3f scanMs=%.3f matches=%d bytes=%d capped=%d indFoo=%d indMid=%d ind0=%d ok=%d\n",
+                   full5000.refreshMs, full5000.scanMs, full5000.matches, full5000.bytes,
+                   capped5000 ? 1 : 0, indFoo5000Zero ? 0 : 1, indMid5000Zero ? 0 : 1,
+                   indZero5000 ? 0 : 1, ok2b ? 1 : 0);
+        g_searchDetail += buf;
+        swprintf_s(buf, L"[s09] (3) pathological run+nl select-last-200: refreshMs=%.3f matches=%d bytes=%d ok=%d\n",
+                   ms3, matches3, static_cast<int>(patho.size()), ok3 ? 1 : 0);
+        g_searchDetail += buf;
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 24) {
+        g_searchStage = 25;
+        // —— TC-S10：> 4 MB 文档选中不高亮（决策 A3 防护）——
+        for (core::Document* d : g_docManager.documents()) {
+            g_docManager.closeDocument(d);
+        }
+        g_docManager.newDocument();
+        const std::string unit = "line foo bar\n";
+        std::string huge;
+        huge.reserve(static_cast<std::size_t>(4) * 1024 * 1024 + 512);
+        while (huge.size() <= static_cast<std::size_t>(4) * 1024 * 1024) {
+            huge += unit;
+        }
+        core::Document* doc = g_docManager.activeDocument();
+        doc->setContent(huge);
+        HWND s = g_editors.activeWindow();
+        SendMessageW(s, SCI_SETSEL, 5, 8);
+        PumpUntil([] { return false; }, 60);
+        const auto ind10 = [s](int pos) {
+            return static_cast<int>(SendMessageW(s, SCI_INDICATORVALUEAT,
+                                                 editor::kIndicatorSelectionOccurrence, pos));
+        };
+        const bool ok = s != nullptr && ind10(5) == 0 && ind10(unit.size() + 5) == 0 &&
+                        g_selectionHighlighter.skipped() &&
+                        g_selectionHighlighter.matchCount() == 0;
+        g_stSelHlOver4MB = ok;
+        g_searchDetail += L"[s10] bytes=" +
+                          std::to_wstring(static_cast<long long>(
+                              g_docManager.activeDocument()->content().size())) +
+                          L" ok=" + std::to_wstring(ok ? 1 : 0) + L"\n";
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 25) {
+        g_searchStage = 26;
+        // —— TC-M27（A6b）：焦点在查找对话框的复选框/按钮上（对话框窗口自身持有键盘
+        //    焦点）→ Ctrl+F / Ctrl+H / Ctrl+Shift+H 始终由主循环处理（RouteCommand →
+        //    DoSearchDialog 回到输入框）；对话框内 F3 仍由对话框自身处理、仅跳转一次；
+        //    Ctrl+N 等其余快捷键在对话框内不路由（A6 保留）——
+        for (core::Document* d : g_docManager.documents()) {
+            g_docManager.closeDocument(d);  // 清场（含 > 4 MB 文档）
+        }
+        g_docManager.newDocument();
+        core::Document* doc27 = g_docManager.activeDocument();
+        doc27->setContent("foo foo foo\n");
+        HWND s27 = g_editors.activeWindow();
+        g_searchCtl.setPattern("foo");  // 3 处
+        SendMessageW(s27, SCI_SETSEL, 0, 0);
+        RouteCommand(ui::Command::FindDialog);
+        HWND dlg27 = g_searchDialog.dialogWindowForTest();
+        HWND edit27 = g_searchDialog.findEditForTest();
+        HWND rep27 = g_searchDialog.replaceEditForTest();
+        const auto selStart27 = [s27] {
+            return static_cast<int>(SendMessageW(s27, SCI_GETSELECTIONSTART, 0, 0));
+        };
+        // 从查找框出发 Tab × item 次：焦点流转到复选（2..4）/按钮（5..），对话框窗口持有焦点
+        const auto tabTo = [&](int item) {
+            g_searchDialog.refocusFind();
+            for (int i = 0; i < item; ++i) SendMessageW(dlg27, WM_KEYDOWN, VK_TAB, 0);
+            return dlg27 != nullptr && GetFocus() == dlg27;
+        };
+        bool ok27 = g_searchDialog.active() && dlg27 != nullptr &&
+                    g_searchCtl.matchCount() == 3 && IsWindowEnabled(g_mainWindow);
+        bool a = false, b = false, c = false, d = false, e = false;
+        std::wstring trace;
+        {
+            ScopedModifierState ctrlDown(true);
+            // (a) 复选框焦点（item 2）→ Ctrl+F：主循环消费 → 焦点回查找框并全选
+            const bool at2 = tabTo(2);
+            const bool cF = DispatchKeyLikeMainLoop(dlg27, 'F');
+            DWORD ss = 0, se = 0;
+            SendMessageW(edit27, EM_GETSEL, reinterpret_cast<WPARAM>(&ss),
+                         reinterpret_cast<LPARAM>(&se));
+            const int len = static_cast<int>(SendMessageW(edit27, WM_GETTEXTLENGTH, 0, 0));
+            const bool focusEditA = GetFocus() == edit27;  // 采样于本步（trace 稍后拼接）
+            a = at2 && cF && focusEditA && ss == 0 && se == static_cast<DWORD>(len);
+            // (b) 按钮焦点（item 5）→ Ctrl+H：焦点回替换框
+            const bool at5 = tabTo(5);
+            const bool cH = DispatchKeyLikeMainLoop(dlg27, 'H');
+            const bool focusRepB = GetFocus() == rep27;
+            b = at5 && cH && focusRepB;
+            // (d) 复选框焦点 → Ctrl+N：A6 保留——对话框内不路由到主窗口（不建新文档）
+            const int docsBefore = static_cast<int>(g_docManager.documentCount());
+            const bool at2d = tabTo(2);
+            const bool cN = DispatchKeyLikeMainLoop(dlg27, 'N');
+            d = at2d && !cN && g_docManager.documentCount() == docsBefore &&
+                g_searchDialog.active();
+            trace += L"(a) at2=" + std::to_wstring(at2 ? 1 : 0) + L" cF=" +
+                     std::to_wstring(cF ? 1 : 0) + L" focusEdit=" +
+                     std::to_wstring(focusEditA ? 1 : 0) + L" sel=" +
+                     std::to_wstring(ss) + L"," + std::to_wstring(se) + L"/" +
+                     std::to_wstring(len) + L"\n";
+            trace += L"(b) at5=" + std::to_wstring(at5 ? 1 : 0) + L" cH=" +
+                     std::to_wstring(cH ? 1 : 0) + L" focusRep=" +
+                     std::to_wstring(focusRepB ? 1 : 0) + L"\n";
+            trace += L"(d) at2=" + std::to_wstring(at2d ? 1 : 0) + L" cN=" +
+                     std::to_wstring(cN ? 1 : 0) + L" docs=" +
+                     std::to_wstring(g_docManager.documentCount()) + L"\n";
+        }
+        {
+            ScopedModifierState ctrlShift(true, true);
+            // (c) 复选框焦点 → Ctrl+Shift+H：焦点在工具对话框内时与 Ctrl+H 同义（回替换框）
+            const bool at2 = tabTo(2);
+            const bool cSH = DispatchKeyLikeMainLoop(dlg27, 'H');
+            const bool focusRepC = GetFocus() == rep27;
+            c = at2 && cSH && focusRepC;
+            trace += L"(c) at2=" + std::to_wstring(at2 ? 1 : 0) + L" cSH=" +
+                     std::to_wstring(cSH ? 1 : 0) + L" focusRep=" +
+                     std::to_wstring(focusRepC ? 1 : 0) + L"\n";
+        }
+        {
+            ScopedModifierState noMod(false);
+            // (e) 复选框焦点 → F3：主循环不处理（A6：避免与 EDIT 子类双触发）→ 对话框
+            //    自身跳转恰一次（首跳 → 首个匹配 idx 0；再按 → idx 1，选区 4）
+            const bool at2 = tabTo(2);
+            const bool c1 = DispatchKeyLikeMainLoop(dlg27, VK_F3);
+            const bool first = !c1 && g_searchCtl.currentIndex() == 0 && selStart27() == 0;
+            const bool c2 = DispatchKeyLikeMainLoop(dlg27, VK_F3);
+            e = at2 && first && !c2 && g_searchCtl.currentIndex() == 1 && selStart27() == 4 &&
+                g_searchDialog.active();
+            trace += L"(e) at2=" + std::to_wstring(at2 ? 1 : 0) + L" c1=" +
+                     std::to_wstring(c1 ? 1 : 0) + L" c2=" + std::to_wstring(c2 ? 1 : 0) +
+                     L" idx=" + std::to_wstring(g_searchCtl.currentIndex()) + L" sel=" +
+                     std::to_wstring(selStart27()) + L"\n";
+        }
+        ok27 = ok27 && a && b && c && d && e && g_searchDialog.active() &&
+               CountThreadWindowsOfClass(kSearchDialogWinClass) == 1 &&
+               IsWindowEnabled(g_mainWindow);
+        g_stSchKeyOwnerA6b = ok27;
+        g_searchDetail += L"[m27] ok=" + std::to_wstring(ok27 ? 1 : 0) + L" a=" +
+                          std::to_wstring(a ? 1 : 0) + L" b=" + std::to_wstring(b ? 1 : 0) +
+                          L" c=" + std::to_wstring(c ? 1 : 0) + L" d=" +
+                          std::to_wstring(d ? 1 : 0) + L" e=" + std::to_wstring(e ? 1 : 0) +
+                          L"\n" + trace;
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 26) {
+        g_searchStage = 27;
+        // —— TC-M28（A6b）：提示框显示中（焦点在提示框）→ 主窗口快捷键照常生效 ——
+        //    Ctrl+S 需要有路径的文档（未命名会弹出真实「另存为」系统对话框，headless
+        //    不可驱动）：写临时文件并经打开路径载入；Ctrl+N 新建；F3 跳转
+        if (g_searchDialog.active()) {
+            SendMessageW(g_searchDialog.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+        }
+        std::error_code ec28;
+        const std::filesystem::path m28File =
+            std::filesystem::path(g_selftestSearchOut.empty()
+                                      ? std::filesystem::current_path(ec28).wstring()
+                                      : g_selftestSearchOut)
+                .parent_path() /
+            L"m28-notice-shortcuts.txt";
+        {
+            std::ofstream f(m28File, std::ios::binary | std::ios::trunc);
+            f << "foo foo foo\n";
+        }
+        DoOpenPaths({m28File});
+        core::Document* doc28 = g_docManager.activeDocument();
+        HWND s28 = g_editors.activeWindow();
+        bool ok28 = doc28 != nullptr && s28 != nullptr && !doc28->url().empty() &&
+                    doc28->content() == "foo foo foo\n";
+        SendMessageW(s28, SCI_SETSEL, static_cast<WPARAM>(doc28->content().size()),
+                     static_cast<LPARAM>(doc28->content().size()));  // 光标移到末尾再键入
+        TypeIntoEditor(doc28, L"x");  // 置脏（供 Ctrl+S 实际落盘）；匹配仍在 0/4/8
+        g_searchCtl.setPattern("foo");  // 3 处；索引归 -1（全新会话）
+        SendMessageW(s28, SCI_SETSEL, 0, 0);
+        ShowErrorDialog(L"自测提示", L"提示显示中的主窗口快捷键");
+        const HWND notice28 = g_noticeHost.hwnd();
+        ok28 = ok28 && g_noticeHost.active() && notice28 != nullptr &&
+               GetFocus() == notice28 && IsWindowEnabled(g_mainWindow) && !UiLocked();
+        bool a = false, b = false, c = false;
+        std::wstring trace;
+        {
+            ScopedModifierState ctrlDown(true);
+            // (a) Ctrl+S：主循环消费 → RouteCommand(Save) → 落盘清脏
+            const bool cS = DispatchKeyLikeMainLoop(notice28, 'S');
+            a = cS && !doc28->modified() && g_noticeHost.active();
+            // (c) Ctrl+N：主循环消费 → 新建文档（提示仍显示）
+            const int docsBefore = static_cast<int>(g_docManager.documentCount());
+            const bool cN = DispatchKeyLikeMainLoop(notice28, 'N');
+            c = cN && g_docManager.documentCount() == docsBefore + 1 &&
+                g_noticeHost.active();
+            trace += L"(a) cS=" + std::to_wstring(cS ? 1 : 0) + L" modified=" +
+                     std::to_wstring(doc28->modified() ? 1 : 0) + L"\n";
+            trace += L"(c) cN=" + std::to_wstring(cN ? 1 : 0) + L" docs=" +
+                     std::to_wstring(g_docManager.documentCount()) + L"/" +
+                     std::to_wstring(docsBefore) + L"\n";
+        }
+        {
+            ScopedModifierState noMod(false);
+            // (b) F3：主循环消费 → SearchJumpGlobal → 定位首个匹配（idx 0、选区 0..3）
+            //    注：Ctrl+N 后活动文档为新文档（空内容，无匹配）——切回 doc28 再按
+            g_docManager.setActiveDocument(doc28);
+            HWND s = g_editors.activeWindow();
+            SendMessageW(s, SCI_SETSEL, 0, 0);
+            const HWND noticeNow = g_noticeHost.hwnd();
+            SetFocus(noticeNow);  // 切换文档可能把焦点移到编辑器：显式回到提示框
+            const bool cF3 = DispatchKeyLikeMainLoop(noticeNow, VK_F3);
+            b = cF3 && g_searchCtl.currentIndex() == 0 &&
+                static_cast<int>(SendMessageW(s, SCI_GETSELECTIONSTART, 0, 0)) == 0 &&
+                static_cast<int>(SendMessageW(s, SCI_GETSELECTIONEND, 0, 0)) == 3 &&
+                g_noticeHost.active();
+            trace += L"(b) cF3=" + std::to_wstring(cF3 ? 1 : 0) + L" idx=" +
+                     std::to_wstring(g_searchCtl.currentIndex()) + L"\n";
+        }
+        // 关闭提示：焦点归还（prevFocus_），不锁窗
+        if (HWND h = g_noticeHost.hwnd()) PostMessageW(h, WM_KEYDOWN, VK_RETURN, 0);
+        const bool closed28 = PumpUntil([] { return !g_noticeHost.active(); }) &&
+                              CountThreadWindowsOfClass(kNoticeWinClass) == 0 &&
+                              IsWindow(g_mainWindow) && !UiLocked();
+        ok28 = ok28 && a && b && c && closed28;
+        g_stSchNoticeShortcuts = ok28;
+        g_searchDetail += L"[m28] ok=" + std::to_wstring(ok28 ? 1 : 0) + L" a=" +
+                          std::to_wstring(a ? 1 : 0) + L" b=" + std::to_wstring(b ? 1 : 0) +
+                          L" c=" + std::to_wstring(c ? 1 : 0) + L" closed=" +
+                          std::to_wstring(closed28 ? 1 : 0) + L"\n" + trace;
+        for (core::Document* d : g_docManager.documents()) {
+            g_docManager.closeDocument(d);  // 收场（doc28 已保存干净；新建文档干净）
+        }
+        std::error_code ec;
+        std::filesystem::remove(m28File, ec);
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 27) {
+        g_searchStage = 28;
+        // —— TC-M30（A4b）：系统文件对话框期间的模态门禁 —— headless 无法驱动真实
+        //    GetOpenFileName/GetSaveFileName（会弹出可见系统对话框，违反防扰约定），
+        //    三处系统文件对话框（打开/另存为/重命名）与文档列表对话框共用的
+        //    SystemFileDialogScope 在此直测（等价路径：进入作用域 == 文件对话框打开）——
+        g_docManager.newDocument();
+        core::Document* doc30 = g_docManager.activeDocument();
+        doc30->setContent("foo\n");
+        HWND s30 = g_editors.activeWindow();
+        RouteCommand(ui::Command::FindDialog);  // 兄弟弹层 1：非模态工具对话框
+        ShowErrorDialog(L"自测提示", L"文件对话框前的提示");  // 兄弟弹层 2：提示框
+        const HWND searchDlg30 = g_searchDialog.hwnd();
+        const HWND notice30 = g_noticeHost.hwnd();
+        const bool before30 = g_searchDialog.active() && g_noticeHost.active() &&
+                              searchDlg30 != nullptr && notice30 != nullptr &&
+                              IsWindowEnabled(searchDlg30) && IsWindowEnabled(notice30) &&
+                              !g_fileDialogOpen && !UiLocked();
+        bool inside30 = false, rejected30 = false, queued30 = false;
+        {
+            const SystemFileDialogScope modal;  // = 进入系统文件对话框
+            inside30 = g_fileDialogOpen && UiLocked() &&  // 模态门禁：uiLocked 语义
+                       !IsWindowEnabled(searchDlg30) && !IsWindowEnabled(notice30) &&  // A4b
+                       IsWindowEnabled(g_mainWindow);  // 助手不禁用宿主本身
+            // 期间到达的提示：入队（提示已在显示 → 入队不丢）
+            ShowErrorDialog(L"自测提示", L"文件对话框期间到达的提示");
+            queued30 = g_noticeHost.queuedCountForTest() == 1 && g_noticeHost.active();
+            // 模态期间 WM_CLOSE 被拒（UiLocked）：泵一拍让消息派发，主窗口仍在
+            PostMessageW(g_mainWindow, WM_CLOSE, 0, 0);
+            PumpUntil([] { return false; }, 50);
+            rejected30 = IsWindow(g_mainWindow) && g_fileDialogOpen && UiLocked();
+        }
+        // 作用域结束：门禁标志与兄弟弹层恢复
+        const bool after30 = !g_fileDialogOpen && !UiLocked() && IsWindow(g_mainWindow) &&
+                             IsWindowEnabled(searchDlg30) && IsWindowEnabled(notice30) &&
+                             g_searchDialog.active() && g_noticeHost.active();
+        // 关闭第一条提示 → drain 显示入队的第二条 → 再关闭
+        if (HWND h = g_noticeHost.hwnd()) PostMessageW(h, WM_KEYDOWN, VK_RETURN, 0);
+        const bool secondShown = PumpUntil([] { return g_noticeHost.active() &&
+                                                       g_noticeHost.queuedCountForTest() == 0; }) &&
+                                 g_noticeHost.active() &&
+                                 CountThreadWindowsOfClass(kNoticeWinClass) == 1;
+        if (HWND h = g_noticeHost.hwnd()) PostMessageW(h, WM_KEYDOWN, VK_RETURN, 0);
+        const bool allClosed30 = PumpUntil([] { return !g_noticeHost.active(); }) &&
+                                 CountThreadWindowsOfClass(kNoticeWinClass) == 0;
+        // 兄弟弹层恢复后仍可正常关闭
+        SendMessageW(searchDlg30, WM_KEYDOWN, VK_ESCAPE, 0);
+        const bool ok30 = before30 && inside30 && rejected30 && queued30 && after30 &&
+                          secondShown && allClosed30 && !g_searchDialog.active() &&
+                          IsWindow(g_mainWindow) && !UiLocked() &&
+                          GetFocus() == s30;  // 查找对话框关闭 → 焦点回编辑器
+        g_stSchFileDialogScope = ok30;
+        g_searchDetail += L"[m30] ok=" + std::to_wstring(ok30 ? 1 : 0) + L" before=" +
+                          std::to_wstring(before30 ? 1 : 0) + L" inside=" +
+                          std::to_wstring(inside30 ? 1 : 0) + L" rejected=" +
+                          std::to_wstring(rejected30 ? 1 : 0) + L" queued=" +
+                          std::to_wstring(queued30 ? 1 : 0) + L" after=" +
+                          std::to_wstring(after30 ? 1 : 0) + L" secondShown=" +
+                          std::to_wstring(secondShown ? 1 : 0) + L" allClosed=" +
+                          std::to_wstring(allClosed30 ? 1 : 0) + L"\n";
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 28) {
+        g_searchStage = 29;
+        // —— TC-M31（A3c）：焦点在查找对话框内时重复 Ctrl+F/H 不用编辑器残留选区
+        //    覆盖正在输入的查找串。A6b 后 Ctrl+F/H 统一走 DoSearchDialog，而 A3b
+        //    以「选区 == 当前匹配」为判据：pattern 一变索引即复位，判据失效——
+        //    故 A3 的查找串更新仅当焦点不在对话框内时执行（对照分支覆盖 A3）——
+        if (g_searchDialog.active()) {
+            SendMessageW(g_searchDialog.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+        }
+        for (core::Document* d : g_docManager.documents()) {
+            g_docManager.closeDocument(d);  // 清场（TC-M30 遗留文档）
+        }
+        g_docManager.newDocument();
+        g_docManager.activeDocument()->setContent("foo bar\nfoo bar\n");  // foo: 0,8；bar: 4,12
+        HWND s = g_editors.activeWindow();
+        g_searchCtl.setPattern("foo");  // 2 处；索引复位（全新会话）
+        g_searchDialog.syncPatternInput(L"foo");
+        RouteCommand(ui::Command::FindDialog);  // 打开（非模态）
+        HWND edit = g_searchDialog.findEditForTest();
+        wchar_t buf[32] = {};
+        const auto selStart = [s] {
+            return static_cast<int>(SendMessageW(s, SCI_GETSELECTIONSTART, 0, 0));
+        };
+        const auto selEnd = [s] {
+            return static_cast<int>(SendMessageW(s, SCI_GETSELECTIONEND, 0, 0));
+        };
+        const auto textIs = [&](const wchar_t* expected) {
+            wchar_t cur[32] = {};
+            GetWindowTextW(edit, cur, 32);
+            return wcscmp(cur, expected) == 0;
+        };
+        bool ok = g_searchDialog.active() && g_searchCtl.matchCount() == 2;
+        // Enter：首跳定位首个 foo [0,3) → 再 Enter 推进到第二个 foo（选区 [8,11)）
+        SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
+        SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
+        ok = ok && g_searchCtl.currentIndex() == 1 && selStart() == 8 && selEnd() == 11;
+        // 焦点在查找框输入 "bar"（WM_CHAR 直投不动焦点；pattern 变化 → 索引复位，
+        // 编辑器残留选区 [8,11) 自此不再是「当前匹配」——A3b 判据失效）
+        SetFocus(edit);
+        SearchSelftestTypePattern(edit, L"bar");
+        const bool focusInDlg =
+            GetAncestor(GetFocus(), GA_ROOT) == g_searchDialog.hwnd();
+        ok = ok && focusInDlg && g_searchCtl.params().pattern == "bar";
+        // Ctrl+F（A3c）：查找串仍为 "bar"、焦点回查找框
+        RouteCommand(ui::Command::FindDialog);
+        GetWindowTextW(edit, buf, 32);
+        ok = ok && wcscmp(buf, L"bar") == 0 && GetFocus() == edit &&
+             g_searchCtl.params().pattern == "bar" &&
+             CountThreadWindowsOfClass(kSearchDialogWinClass) == 1;
+        // Ctrl+H（A3c）：查找串仍为 "bar"、焦点回替换框
+        RouteCommand(ui::Command::ReplaceDialog);
+        GetWindowTextW(edit, buf, 32);
+        ok = ok && wcscmp(buf, L"bar") == 0 &&
+             GetFocus() == g_searchDialog.replaceEditForTest() &&
+             g_searchCtl.params().pattern == "bar";
+        // ② Tab 至复选框（复选为自绘控件：实际 Win32 焦点落在对话框根窗口，
+        //    即「虚拟焦点在对话框根」）再 Ctrl+F——A3c 守卫以焦点根窗口判定，
+        //    本分支防其退化为 GetFocus()==findEdit_ 判定（A16/最终复审可选项）
+        SetFocus(edit);                              // 回查找框（Ctrl+H 遗留替换框焦点）
+        SendMessageW(edit, WM_KEYDOWN, VK_TAB, 0);   // 查找框 → 替换框
+        SendMessageW(edit, WM_KEYDOWN, VK_TAB, 0);   // 替换框 → 复选框（焦点根 = 对话框窗口）
+        ok = ok && GetFocus() == g_searchDialog.hwnd() &&
+             g_searchCtl.params().pattern == "bar";
+        RouteCommand(ui::Command::FindDialog);
+        GetWindowTextW(edit, buf, 32);
+        ok = ok && wcscmp(buf, L"bar") == 0 && GetFocus() == edit &&
+             g_searchCtl.params().pattern == "bar";
+        const bool tabRootKept = g_searchCtl.params().pattern == "bar";  // 分支②时点采样（对照分支改 "foo" 前才非 0）
+        // 对照（A3）：焦点移到编辑器、选区停在 [8,11)（非当前匹配）→ Ctrl+F 把
+        // 选区文本填入查找串
+        SetFocus(s);
+        RouteCommand(ui::Command::FindDialog);
+        GetWindowTextW(edit, buf, 32);
+        ok = ok && wcscmp(buf, L"foo") == 0 && GetFocus() == edit &&
+             g_searchCtl.params().pattern == "foo";
+        g_stSchFocusGuard = ok;
+        g_searchDetail += L"[m31] idx=" + std::to_wstring(g_searchCtl.currentIndex()) +
+                          L" pattern=" + core::utf8ToWide(g_searchCtl.params().pattern) +
+                          L" focusFind=" + std::to_wstring(GetFocus() == edit ? 1 : 0) +
+                          L" focusReplace=" +
+                          std::to_wstring(GetFocus() == g_searchDialog.replaceEditForTest() ? 1 : 0) +
+                          L" tabRootKept=" +
+                          std::to_wstring(tabRootKept ? 1 : 0) +
+                          L"\n";
+        if (g_searchDialog.active()) {
+            SendMessageW(g_searchDialog.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+        }
+        PostMessageW(g_mainWindow, kMsgSearchSelftestStage, 0, 0);
+    } else if (g_searchStage == 29) {
+        g_searchStage = 30;
+        // —— TC-M15：重新打开查找 → 写结果文件 → 主窗口 WM_CLOSE 正常退出 ——
+        HWND s = g_editors.activeWindow();
+        SendMessageW(s, SCI_SETSEL, 0, 0);
+        if (g_searchDialog.active()) {
+            SendMessageW(g_searchDialog.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+        }
+        RouteCommand(ui::Command::FindDialog);  // 重新打开（非模态）
+        g_stSchCloseWhileOpen = g_searchDialog.active() && IsWindow(g_mainWindow) &&
+                                IsWindowEnabled(g_mainWindow) && !UiLocked();
         WriteSearchSelftestResult();
+        // 非模态：UiLocked 为假 → 直接退出；owned 对话框由系统先行销毁
+        //（WM_DESTROY 静默清理，不回调），进程正常退出由验证脚本判定
         PostMessageW(g_mainWindow, WM_CLOSE, 0, 0);
     }
 }
@@ -5119,17 +6615,20 @@ void RunSearchSelftestStage() {
 // ---------------------------------------------------------------------------
 // 列模式填充编号自动化验证（--selftest-numbering[=<结果文件>]）
 //
-// 驱动方式（对齐查找 selftest 先例）：打开对话框前投递 kMsgNumberingSelftestStage，
-// 模态循环 GetMessage 派发之（宿主 EnableWindow 禁用不影响消息投递）。对话框为
+// 驱动方式（A7：保留阶段机 + 嵌套泵）：打开对话框前投递 kMsgNumberingSelftestStage，
+// RouteCommand 后非模态 open 立即返回，PumpUntil(!active) 泵消息到对话框关闭——
+// 阶段消息（1/3：Enter 确定等）在泵内由主循环同一套分发逻辑推进。对话框为
 // DEC-009 全局实例 g_numberingDialog，经 dialogWindowForTest 定位。EDIT 用
 // EM_SETSEL+WM_CHAR 录入、Enter/Tab/Space 用 WM_KEYDOWN
 // （EDIT 子类化与对话框键盘流转的真实路径）。另直调 g_multiCursor.insertNumbering
-// 覆盖非空选区替换与路由防御两层。
+// 覆盖非空选区替换与路由防御两层；TC-M17 覆盖非模态期间多光标被取消（A2）。
 // ---------------------------------------------------------------------------
 
 bool g_stNumMenuState = false, g_stNumFill = false, g_stNumUndoRedo = false;
 bool g_stNumPadNeg = false, g_stNumReplace = false, g_stNumGuard = false;
 bool g_stNumPrefill = false;  // 对话框预填（默认 1/1；DEC-005 会话内记忆一致性）
+bool g_stNumNonModal = false;  // 非模态打开：宿主可用、不锁窗；泵到关闭后确定生效
+bool g_stNumCollapsed = false;  // TC-M17（A2）：打开期间多光标收缩 → 确定不填充仅关闭
 std::wstring g_numberingDetail;  // 采样明细（失败定位；写 <结果文件>.detail.txt）
 
 // 测试内容：L0 alpha[0,5) \n5 L1 beta[6,10) \n10 L2 gamma[11,16)
@@ -5154,6 +6653,10 @@ void WriteNumberingSelftestResult() {
         {"non-empty selections replaced in place, outside text untouched",
          &g_stNumReplace},
         {"route guards: single-caret/no-document command is a no-op", &g_stNumGuard},
+        {"non-modal open keeps main window enabled and unlocked; ok applies after pumping until closed",
+         &g_stNumNonModal},
+        {"TC-M17 multi-cursor collapsed while dialog open: ok closes without filling (A2)",
+         &g_stNumCollapsed},
     };
     bool all = true;
     std::ofstream f(out, std::ios::trunc);
@@ -5247,13 +6750,18 @@ void RunNumberingSelftestStage() {
         g_stNumMenuState = ok;
 
         // —— 场景2 对话框填充（TC-001）——
-        // 先投递阶段消息再进模态：模态循环 GetMessage 派发（宿主禁用不影响
-        // 消息投递——查找 selftest 同款先例；对话框为栈上局部实例，无 onOpened
-        // 可注入，阶段消息即注入通道）
+        // 先投递阶段消息再打开对话框：非模态 open 立即返回（主窗口保持可用），
+        // 阶段 1 在下方泵内推进（Enter 确定 → 回调按当时编辑器填充 → 关闭）
         PostMessageW(g_mainWindow, kMsgNumberingSelftestStage, 0, 0);
-        RouteCommand(ui::Command::InsertNumbering);  // 模态（阻塞至阶段 1 确定）
+        RouteCommand(ui::Command::InsertNumbering);  // 非模态：立即返回
+        g_stNumNonModal = g_numberingDialog.active() && IsWindowEnabled(g_mainWindow) &&
+                          !UiLocked() &&
+                          CountThreadWindowsOfClass(L"QcnoteNumberingDialogWindow") == 1;
+        const bool closed1 =
+            PumpUntil([] { return !g_numberingDialog.active(); }) && IsWindow(g_mainWindow);
+        g_stNumNonModal = g_stNumNonModal && closed1;
         const std::string kFilled = "1alpha\n2beta\n3gamma";
-        g_stNumFill = doc->content() == kFilled && EditorTextOf(doc) == kFilled &&
+        g_stNumFill = closed1 && doc->content() == kFilled && EditorTextOf(doc) == kFilled &&
                       NumberingSelftestCarets(s) == std::vector<int>{1, 8, 14};
         g_numberingDetail +=
             L"[fill] content=" + core::utf8ToWide(doc->content()) + L" carets=";
@@ -5296,9 +6804,11 @@ void RunNumberingSelftestStage() {
         HWND s = g_editors.activeWindow();
         NumberingSelftestLineStartCarets(s);
         PostMessageW(g_mainWindow, kMsgNumberingSelftestStage, 0, 0);
-        RouteCommand(ui::Command::InsertNumbering);  // 模态（阶段 3 驱动）
+        RouteCommand(ui::Command::InsertNumbering);  // 非模态：立即返回（阶段 3 泵内驱动）
+        const bool closed2 =
+            PumpUntil([] { return !g_numberingDialog.active(); }) && IsWindow(g_mainWindow);
         const std::string kPadded = "-15alpha\n-05beta\n05gamma";
-        g_stNumPadNeg = doc->content() == kPadded && EditorTextOf(doc) == kPadded &&
+        g_stNumPadNeg = closed2 && doc->content() == kPadded && EditorTextOf(doc) == kPadded &&
                         NumberingSelftestCarets(s) == std::vector<int>{3, 12, 19};
         g_numberingDetail +=
             L"[padneg] content=" + core::utf8ToWide(doc->content()) + L" carets=";
@@ -5358,6 +6868,43 @@ void RunNumberingSelftestStage() {
         guard = guard && g_docManager.documentCount() == 0 &&
                 g_editors.activeWindow() == nullptr;
         g_stNumGuard = guard;
+        PostMessageW(g_mainWindow, kMsgNumberingSelftestStage, 0, 0);  // 阶段 5：TC-M17
+    } else if (g_numberingStage == 5) {
+        g_numberingStage = 6;
+        // —— TC-M17（A2）：多光标 → 打开编号 → 泵内回编辑器 Esc 收缩为单光标 →
+        //    对话框 Enter 确定 → 按当时编辑器重新校验失败：不填充、内容不变、
+        //    对话框关闭 ——
+        g_docManager.newDocument();
+        core::Document* doc = g_docManager.activeDocument();
+        doc->setContent(kNumberingContent);
+        HWND s = g_editors.windowForTest(doc);
+        NumberingSelftestLineStartCarets(s);  // 3 空光标（L0/L1/L2 行首）
+        const bool multiBefore = editor::MultiCursorHost::active(s);
+        RouteCommand(ui::Command::InsertNumbering);  // 非模态：立即返回
+        bool ok = multiBefore && g_numberingDialog.active() && IsWindowEnabled(g_mainWindow);
+        // 泵内：消息照常流转一小段（对话框打开、主窗口可用），焦点回编辑器
+        PumpUntil([] { return false; }, 60);
+        if (!IsWindow(g_mainWindow)) return;
+        HWND dlg = g_numberingDialog.dialogWindowForTest();
+        ok = ok && dlg != nullptr && g_numberingDialog.active();
+        {
+            ScopedModifierState noMod(false);
+            SetFocus(s);  // 非模态：用户回到编辑器
+            DispatchKeyLikeMainLoop(s, VK_ESCAPE);  // Esc → 多光标收缩为单光标（主循环分发路径）
+        }
+        ok = ok && !editor::MultiCursorHost::active(s) && g_numberingDialog.active() &&
+             static_cast<int>(SendMessageW(s, SCI_GETSELECTIONS, 0, 0)) == 1;
+        // Enter 发到起始值 EDIT（真实路径：焦点在输入框内按 Enter → EDIT 子类化
+        // → accept → 同步移除子类化并销毁对话框——调用栈内销毁的稳定性覆盖）
+        SendMessageW(g_numberingDialog.startEditForTest(), WM_KEYDOWN, VK_RETURN, 0);
+        ok = ok && !g_numberingDialog.active() && IsWindow(g_mainWindow) &&
+             IsWindowEnabled(g_mainWindow) && doc->content() == kNumberingContent &&
+             EditorTextOf(doc) == kNumberingContent &&
+             CountThreadWindowsOfClass(L"QcnoteNumberingDialogWindow") == 0;
+        g_stNumCollapsed = ok;
+        g_numberingDetail += L"[m17] multiBefore=" + std::to_wstring(multiBefore ? 1 : 0) +
+                            L" content=" + core::utf8ToWide(doc->content()) + L" active=" +
+                            std::to_wstring(g_numberingDialog.active() ? 1 : 0) + L"\n";
         WriteNumberingSelftestResult();
         PostMessageW(g_mainWindow, WM_CLOSE, 0, 0);
     }
@@ -5384,6 +6931,7 @@ void RunNumberingSelftestStage() {
 bool g_stThLightBaseline = false, g_stThLightEditor = false;
 bool g_stThDarkApply = false, g_stThDarkPixels = false, g_stThDarkEditor = false;
 bool g_stThDialogDwm = false, g_stThSearchDwm = false;
+bool g_stThSearchLive = false;  // TC-M20：查找对话框打开期间切主题即时生效（DWM + EDIT 画刷）
 bool g_stThBackLight = false, g_stThBackEditor = false;
 
 // PrintWindow + PW_RENDERFULLCONTENT：经 DWM 重定向表面抓取（对「可见但
@@ -5553,6 +7101,16 @@ bool CheckEditorThemeColors(uint32_t foreExp, uint32_t backExp, uint32_t caretEx
                                        editor::kIndicatorSearchMatch, 0);
     const LRESULT ind9 = SendMessageW(sci, SCI_INDICGETFORE,
                                       editor::kIndicatorSearchCurrent, 0);
+    // 选区同文高亮 indicator 10（TC-S11，需求-选区相同文本高亮）：fore =
+    // 当前色板 selectionBackground、alpha 固定 0x55（约 1/3 透明）、形状
+    // ROUNDBOX（形状为非颜色线索；深浅两主题各自断言，色随 token 派生）
+    const uint32_t selBackExp = ui::CurrentPalette().selectionBackground & 0xFFFFFFu;
+    const LRESULT ind10 = SendMessageW(sci, SCI_INDICGETFORE,
+                                       editor::kIndicatorSelectionOccurrence, 0);
+    const LRESULT ind10a = SendMessageW(sci, SCI_INDICGETALPHA,
+                                        editor::kIndicatorSelectionOccurrence, 0);
+    const LRESULT ind10s = SendMessageW(sci, SCI_INDICGETSTYLE,
+                                        editor::kIndicatorSelectionOccurrence, 0);
     const auto u = [](LRESULT c) -> unsigned {
         return static_cast<unsigned>(c & 0xFFFFFFu);
     };
@@ -5561,10 +7119,15 @@ bool CheckEditorThemeColors(uint32_t foreExp, uint32_t backExp, uint32_t caretEx
                     colorOf(caret) == (caretExp & 0xFFFFFFu) &&
                     colorOf(ind8) == (indicMatchExp & 0xFFFFFFu) &&
                     ind8a == indicAlphaExp &&
-                    colorOf(ind9) == (indicBorderExp & 0xFFFFFFu);
+                    colorOf(ind9) == (indicBorderExp & 0xFFFFFFu) &&
+                    colorOf(ind10) == selBackExp &&
+                    ind10a == 0x55 && ind10s == INDIC_ROUNDBOX;
     wchar_t buf[160];
-    swprintf_s(buf, L"[editor] fore=%06X back=%06X caret=%06X i8=%06X a8=%d i9=%06X\n",
-               u(fore), u(back), u(caret), u(ind8), static_cast<int>(ind8a), u(ind9));
+    swprintf_s(buf, L"[editor] fore=%06X back=%06X caret=%06X i8=%06X a8=%d i9=%06X "
+                    L"i10=%06X(exp %06X) a10=%d s10=%d\n",
+               u(fore), u(back), u(caret), u(ind8), static_cast<int>(ind8a), u(ind9),
+               u(ind10), selBackExp, static_cast<int>(ind10a),
+               static_cast<int>(ind10s));
     g_themeDetail += buf;
     return ok;
 }
@@ -5590,6 +7153,8 @@ void WriteThemeSelftestResult() {
          &g_stThDialogDwm},
         {"search dialog popup + its DWM dark attribute in dark theme",
          &g_stThSearchDwm},
+        {"TC-M20 open search dialog follows live theme toggles (DWM attr + edit brush color)",
+         &g_stThSearchLive},
         {"toggle back to light: pixels return to light tokens", &g_stThBackLight},
         {"light editor colors restored after toggling back", &g_stThBackEditor},
     };
@@ -5665,14 +7230,46 @@ void RunThemeSelftestStage() {
         PostMessageW(g_mainWindow, kMsgThemeSelftestStage, 0, 0);
     } else if (g_themeStage == 2) {
         g_themeStage = 3;
-        // —— 查找对话框（深色下打开：DWM 属性 + EDIT 换肤创建路径走通即关闭）——
-        g_searchDialog.onOpened = [] {
-            HWND d = g_searchDialog.dialogWindowForTest();
-            g_stThSearchDwm = d != nullptr && ui::QueryImmersiveDark(d);
-            if (d) SendMessageW(d, WM_KEYDOWN, VK_ESCAPE, 0);  // 采样即关
+        // —— TC-M20：深色下打开查找对话框（非模态）→ 采样 DWM → 切浅色 → 对话框
+        //    DWM 属性与 EDIT 画刷色同步 → 切回深色再断言 → Esc 关闭（不再依赖
+        //    onOpened 内同步 Esc；对话框打开期间不调用 SampleThemePixels）——
+        HWND s = g_editors.activeWindow();
+        SendMessageW(s, SCI_SETSEL, 0, 0);
+        RouteCommand(ui::Command::FindDialog);  // 非模态：立即返回（深色下创建）
+        HWND d = g_searchDialog.dialogWindowForTest();
+        g_stThSearchDwm = g_searchDialog.active() && d != nullptr && ui::QueryImmersiveDark(d);
+        // 经对话框窗口过程取 WM_CTLCOLOREDIT 返回的画刷色（EDIT 背景换肤口径）
+        const auto editBrushIs = [&](HWND edit, uint32_t expectedArgb) {
+            HDC dc = GetDC(d);
+            if (!dc) return false;
+            const LRESULT r = SendMessageW(d, WM_CTLCOLOREDIT, reinterpret_cast<WPARAM>(dc),
+                                           reinterpret_cast<LPARAM>(edit));
+            LOGBRUSH lb{};
+            const bool ok = GetObjectW(reinterpret_cast<HGDIOBJ>(r), sizeof(lb), &lb) != 0 &&
+                            lb.lbColor == ui::ToColorRef(expectedArgb) &&
+                            GetBkColor(dc) == ui::ToColorRef(expectedArgb);
+            ReleaseDC(d, dc);
+            return ok;
         };
-        RouteCommand(ui::Command::FindDialog);
-        g_searchDialog.onOpened = nullptr;
+        bool ok = g_stThSearchDwm;
+        // 切浅色：对话框打开期间切主题（ApplyThemeToWindowTree → onThemeChanged）
+        RouteCommand(ui::Command::ToggleDarkTheme);
+        ok = ok && IsWindow(d) && g_searchDialog.active() && !ui::QueryImmersiveDark(d) &&
+             editBrushIs(g_searchDialog.findEditForTest(), light.contentBackground) &&
+             editBrushIs(g_searchDialog.replaceEditForTest(), light.contentBackground);
+        const bool lightOk = ok;
+        // 切回深色再断言
+        RouteCommand(ui::Command::ToggleDarkTheme);
+        ok = ok && IsWindow(d) && g_searchDialog.active() && ui::QueryImmersiveDark(d) &&
+             editBrushIs(g_searchDialog.findEditForTest(), dark.contentBackground) &&
+             editBrushIs(g_searchDialog.replaceEditForTest(), dark.contentBackground);
+        g_stThSearchLive = ok;
+        // Esc 发到查找框 EDIT（真实路径：EDIT 子类化内同步关闭；焦点回编辑器）
+        SendMessageW(g_searchDialog.findEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
+        g_stThSearchLive = g_stThSearchLive && !g_searchDialog.active() && IsWindow(g_mainWindow) &&
+                           GetFocus() == s;
+        g_themeDetail += L"[tc-m20] light=" + std::to_wstring(lightOk ? 1 : 0) +
+                         L" dark=" + std::to_wstring(ok ? 1 : 0) + L"\n";
         PostMessageW(g_mainWindow, kMsgThemeSelftestStage, 0, 0);
     } else if (g_themeStage == 3) {
         g_themeStage = 4;
@@ -6115,6 +7712,21 @@ void RestoreAtStartup(HWND hwnd) {
                  SWP_NOZORDER | SWP_NOACTIVATE);
     g_lastNormal = geom;  // WM_MOVE/WM_SIZE 亦会记录（此处显式兜底）
     g_lastMaximized = false;
+    // --headless（最终复审应改-N1）：上一步几何恢复把 WinMain 的启动停泊覆盖
+    // 为真实屏幕内几何，owner 锚定弹层（字体/查找/编号对话框、菜单弹层、提示
+    // 框、草稿冲突模态框）以其为中心 SW_SHOW 即在屏幕内可见（主窗口本身不显
+    // 示，但弹层自身可见）。重新停泊到主工作区下方屏幕外的等价离屏点，一处修
+    // 复覆盖全部 owner 锚定弹层。不用 WinMain 启动停泊的 (-32000,-32000)：
+    // 跨进程 e2e 驱动把窗口坐标按 16 位打包进消息 lParam（负坐标掩码后超出
+    // Int16 上限会溢出，实测 MakeLParam 类助手 FATAL），(320,20000) 同样全程
+    // 离屏且落在 Int16 正区间；停泊触发的 WM_MOVE 会把停泊坐标记入
+    // g_lastNormal，随后用恢复几何覆盖回，会话保存与 dump 的几何口径仍为
+    // 「恢复的几何」
+    if (g_headless) {
+        SetWindowPos(hwnd, nullptr, 320, 20000, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        g_lastNormal = geom;
+    }
     // 会话恢复的 docList 值已就位（上方 [editor] 段），统一重布局一次兜底：
     // 恢复几何与创建时尺寸相同时 SetWindowPos 不产生 WM_SIZE（尺寸未变），
     // 面板可见/宽度的最终几何须经本调用落实（编辑区收缩/欢迎页左内缩）
@@ -6123,7 +7735,8 @@ void RestoreAtStartup(HWND hwnd) {
     // —— 4) 显示（几何已就位，无跳变；恢复最大化优先于 nCmdShow）——
     // --noactivate：可见但不抢前台焦点（metrics「启动到可见」计时口径保留）；
     // --headless（e2e/持久化路径）：完全不显示——e2e 驱动全为消息直投，
-    // 无焦点语义依赖；几何断言用 GetWindowRect，不可见不受影响
+    // 无焦点语义依赖；headless 下几何断言按 dump 口径（dump 报 g_lastNormal
+    // 逻辑几何，GetWindowRect 为停泊坐标 (320,20000)）
     if (g_noActivate) {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         UpdateWindow(hwnd);
@@ -6244,7 +7857,8 @@ std::string JsonEscape(std::string_view s) {
 }
 
 /// kMsgSelftestDump 处理：当前文档列表（名/路径/uid/光标/脏/内容）、激活
-/// 下标、窗口矩形与 normal 几何 → JSON 写 g_selftestDumpPath（临时文件 +
+/// 下标、窗口矩形（headless 下为停泊坐标 (320,20000)）与 normal 几何
+/// （dump 口径 = g_lastNormal 逻辑几何）→ JSON 写 g_selftestDumpPath（临时文件 +
 /// 原子替换，避免采样方读到半截）。e2e 经 SendMessageTimeout 同步调用后读文件
 void WriteSelftestDump() {
     if (g_selftestDumpPath.empty() || !g_mainWindow) return;
@@ -6332,8 +7946,32 @@ void WriteSelftestDump() {
     // family 为 UTF-8 归一枚举拼写，size 为整数 pt）
     json += "  \"font\": {\"family\": \"" + JsonEscape(g_font.family) +
             "\", \"size\": " + std::to_string(g_font.sizePt) + "},\n";
+    // 弹窗状态采样（弹窗非模态化 e2e 断言）：uiLocked=UiLocked()（仅模态确认框/
+    // 系统文件对话框/菜单 tracking），mainEnabled=主窗口 IsWindowEnabled，
+    // modal=g_dialogHost 是否在显示，notice/noticeQueued=非模态提示在显示/排队
+    // 数，search/font/numbering=三个非模态工具对话框是否打开
+    json += "  \"dialogs\": {\"uiLocked\": " + std::string(UiLocked() ? "true" : "false") +
+            ", \"mainEnabled\": " + std::string(IsWindowEnabled(g_mainWindow) ? "true" : "false") +
+            ", \"modal\": " + std::string(g_dialogHost.active() ? "true" : "false") +
+            ", \"notice\": " + std::string(g_noticeHost.active() ? "true" : "false") +
+            ", \"noticeQueued\": " + std::to_string(g_noticeHost.queuedCountForTest()) +
+            ", \"search\": " + std::string(g_searchDialog.active() ? "true" : "false") +
+            ", \"font\": " + std::string(g_fontDialog.active() ? "true" : "false") +
+            ", \"numbering\": " + std::string(g_numberingDialog.active() ? "true" : "false") +
+            "},\n";
     RECT wr{};
-    GetWindowRect(g_mainWindow, &wr);
+    if (g_headless && g_lastNormal.width > 0) {
+        // --headless：主窗口停泊离屏（启动期 -32000；会话几何恢复后重停泊到
+        // (320,20000)），实时 GetWindowRect 是停泊坐标——
+        // dump 改报 g_lastNormal（WM_MOVE/WM_SIZE 持续同步的逻辑几何；会话
+        // 恢复场景即「恢复的几何」），会话 e2e 几何断言口径保持不变
+        wr.left = g_lastNormal.x;
+        wr.top = g_lastNormal.y;
+        wr.right = g_lastNormal.x + g_lastNormal.width;
+        wr.bottom = g_lastNormal.y + g_lastNormal.height;
+    } else {
+        GetWindowRect(g_mainWindow, &wr);
+    }
     json += "  \"window\": {\"x\": " + std::to_string(wr.left) +
             ", \"y\": " + std::to_string(wr.top) +
             ", \"width\": " + std::to_string(wr.right - wr.left) +
@@ -6545,6 +8183,11 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_menuHost.onCommand = &RouteCommand;
         g_menuHost.onOpened = [] {};
         g_menuHost.onClosed = [] {};
+        // --headless：主窗口停泊屏幕外（RestoreAtStartup 重停泊，最终复审应
+        // 改-N1），菜单跳过工作区钳制随锚点留在屏幕外，否则子级被钳回屏幕内
+        g_menuHost.setUnclampedForTest(g_headless);
+        // A4：模态确认框退出 → 显示模态期间入队的非模态提示（宿主已恢复启用）
+        g_dialogHost.onModalEnded = [] { g_noticeHost.drain(); };
         g_titleBar.onMenuButtonClicked = [] { OpenMainMenu(); };
         // —— Tab 条 + 欢迎页 ——
         g_tabs.attach(hwnd, &g_menuHost);
@@ -6600,11 +8243,25 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // SCN_MODIFIED 时光标尚未推进，此回调不做 UI 采样）
         // 状态栏刷新：光标路径（SCN_CHARADDED 即时 / SCN_UPDATEUI 空闲排队）
         g_editors.onCursorChanged = [](core::Document*) { RefreshStatusBar(); };
+        // 选区同文高亮：选区变化（SCN_UPDATEUI 的 selChanged 判定，含选区集合
+        // 数变化）→ 重算重绘；键入/撤销/重做后的选区翻转同样经此链路覆盖。
+        // refresh 幂等：无选区/多光标/超阈值走清场分支
+        g_editors.onSelectionChanged = [](core::Document*) {
+            g_selectionHighlighter.refresh();
+        };
         // M3-B：实例窗口创建/销毁 → 多光标子类化挂接（Alt+Click/触发键拦截）
         g_editors.onWindowCreated = [](HWND sci) { g_multiCursor.attachWindow(sci); };
         g_editors.onWindowDestroyed = [](HWND sci) { g_multiCursor.detachWindow(sci); };
         // 多光标集合重建后的状态栏刷新（键入/移动路径经 SCN_UPDATEUI 已覆盖）
-        g_multiCursor.onSelectionsRebuilt = [](HWND) { RefreshStatusBar(); };
+        g_multiCursor.onSelectionsRebuilt = [](HWND) {
+            RefreshStatusBar();
+            // 选区同文高亮：多光标集合重建（Ctrl+D 追加 / Ctrl+Shift+L 全选 /
+            // Esc 收缩）走的 SCI_SETSELECTION 不置 needUpdateUI、不发
+            // SCN_UPDATEUI（Scintilla Editor::SetSelection 仅 QueueIdleWork），
+            // 须在此直连刷新（TC-S05 收缩恢复）。refresh 幂等：多光标态清场、
+            // 收缩后按当前选区重绘，与 SCN_UPDATEUI 链双触发安全
+            g_selectionHighlighter.refresh();
+        };
         // —— 查找替换（B5）——
         g_searchDialog.setClient(&g_searchClient);
         g_searchCtl.onChanged = [] {
@@ -7287,6 +8944,12 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
     case WM_DESTROY:
+        // 幂等兜底：owned 非模态窗口已由系统先行销毁（各自 WM_DESTROY 静默清理，
+        // active_ 已为假），此处应为 no-op；仅防御性收口
+        g_searchDialog.close();
+        g_numberingDialog.close();
+        g_fontDialog.close();
+        g_noticeHost.close();
         EndDocumentListWork();
         StopDeferredListRestore();
         DetachImportedWatch();
@@ -7481,7 +9144,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int nCmdShow)
 
     // --headless 离屏停泊（恢复/自测逻辑之前）：弹出层/对话框以主窗口几何为
     // 锚，停泊到 -32000 保证它们也出现在屏幕外；TOOLWINDOW 扩展样式去掉任务
-    // 栏按钮；后续恢复流程的 SetWindowPos 会覆盖为真实几何（不可见，无影响）
+    // 栏按钮；恢复流程（RestoreAtStartup）应用会话几何后会重新停泊到等价离屏
+    // 点（最终复审应改-N1，见该处注释），自测路径保持本停泊不变
     if (g_headless) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
                           GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_TOOLWINDOW);
@@ -7563,30 +9227,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int nCmdShow)
     StartDeferredListRestore(hwnd); // 窗口和主循环就绪；此前不提交清单来源的文件 I/O。
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        // 窗口级快捷键拦截（Ctrl+N/O/S/W、Ctrl+Shift+S、Ctrl+Tab/Shift+Tab、
-        // Ctrl+F/H、F3/Shift+F3）：焦点在编辑器时同样生效；菜单/对话框模态
-        // 循环期间主循环不泵消息，天然屏蔽
-        if (msg.message == WM_KEYDOWN && !g_selftestMenu && !g_selftestTabs &&
-            HandleGlobalShortcut(static_cast<UINT>(msg.wParam))) {
-            continue;  // 已消费：不产生 WM_CHAR、不分发
-        }
-        // 拖拽取消失效修复（DEC-004 方案①）：焦点在 Scintilla 编辑器子窗口时，
-        // 裸 Esc 经消息循环直达子窗口，主窗口 WM_KEYDOWN 收不到，拖拽无法取消；
-        // 故在消息循环层预拦截（与上方快捷键拦截同理，焦点在编辑器时同样生效）。
-        // 仅拖拽态独占：非拖拽态裸 Esc 语义完全不变（编辑器内 Esc/取消等既有
-        // 行为不受影响）。selftest-tabs 为同步直驱，消息循环泵消息时不可能处于
-        // 拖拽态，故无需 selftest 守卫。文档列表面板分隔条拖拽同款扩展（两种
-        // 拖拽互斥——单捕获唯一持有者，判定顺序仅作防御性回退）
-        if (msg.message == WM_KEYDOWN &&
-            static_cast<UINT>(msg.wParam) == VK_ESCAPE &&
-            (g_tabs.dragging() || g_docList.draggingSplitter())) {
-            if (g_tabs.dragging()) {
-                g_tabs.onKeyDown(VK_ESCAPE, false);  // Tab 拖拽态下取消拖拽
-            } else {
-                g_docList.onKeyDown(VK_ESCAPE);  // 面板分隔条拖拽态下取消回原宽
-            }
-            continue;  // 已消费：不产生 WM_CHAR、不分发到任何子窗口
-        }
+        // 分发前拦截（窗口级快捷键 + 拖拽 Esc；焦点在非模态对话框内时按 A6
+        // 归属不处理）——与自测泵 PumpUntil 共用同一套逻辑
+        if (PreDispatchMessage(msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

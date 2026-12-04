@@ -15,7 +15,8 @@ param(
 #   TC-I06 会话恢复：3 临时文件命令行参数启动 → 逐文档设光标（SCI_GOTOPOS
 #     注入）+ 切活动标签（Ctrl+Tab 真实输入流）→ 移动窗口（SetWindowPos）
 #     → 正常退出 → 重启断言 3 标签顺序/激活/逐文档光标/几何
-#     （ini [window]/[documents] 读取 + dump 采样的 GetWindowRect 双口径）。
+#     （ini [window]/[documents] 读取 + dump 采样的逻辑几何双口径；--headless
+#     下主窗口停泊离屏，dump 报恢复的逻辑几何而非停泊坐标——应改-N1）。
 #   TC-I07 关闭现场还原：三阶段构造与断言——
 #     phase1：[A] + Ctrl+N new-1 键入内容 → 强杀（草稿落盘）；
 #     phase2：恢复得 [A, new-1@1]，叠加命令行 [A, B]（A 去重激活、B 尾部
@@ -391,14 +392,17 @@ try {
          $d.documents[0].cursor -eq 3 -and $d.documents[1].cursor -eq 5 -and $d.documents[2].cursor -eq 7) `
         ("active={0} cursors=[{1},{2},{3}]" -f $d.activeIndex, $d.documents[0].cursor, $d.documents[1].cursor, $d.documents[2].cursor)
 
-    # 移动窗口（保持尺寸；DPI 无关的纯位移）
-    $rect = New-Object QcE2e+RECT
-    [QcE2e]::GetWindowRect($main1, [ref]$rect) | Out-Null
-    $movedX = $rect.Left + 37; $movedY = $rect.Top + 53
+    # 移动窗口（保持尺寸；DPI 无关的纯位移）。位移基准取 dump.window（恢复的
+    # 逻辑几何，屏幕内）而非跨进程 GetWindowRect：--headless 下主窗口停泊屏幕
+    # 外离屏点（最终复审应改-N1 防弹层闪现），实时矩形是停泊坐标，再 +37/+53
+    # 仍离屏，重启时会被会话几何校验拒绝；dump 报 g_lastNormal（WM_MOVE/WM_SIZE
+    # 同步的逻辑几何），移动目标落在屏幕内，会话往返语义不变
+    $d = Get-DumpJson $main1
+    $movedX = [int]$d.window.x + 37; $movedY = [int]$d.window.y + 53
     [QcE2e]::SetWindowPos($main1, [IntPtr]::Zero, $movedX, $movedY, 0, 0, 0x0005) | Out-Null  # SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE
     Start-Sleep -Milliseconds 300
     $d = Get-DumpJson $main1
-    Assert-Cond 'I06/窗口移动生效（dump 采样 GetWindowRect 口径）' `
+    Assert-Cond 'I06/窗口移动生效（dump 采样逻辑几何口径）' `
         ($d.window.x -eq $movedX -and $d.window.y -eq $movedY -and $d.window.maximized -eq $false) `
         ("window=({0},{1})" -f $d.window.x, $d.window.y)
 
@@ -451,7 +455,7 @@ try {
     Assert-Cond 'I06/重启：逐文档光标还原' `
         ($d.documents[0].cursor -eq 3 -and $d.documents[1].cursor -eq 5 -and $d.documents[2].cursor -eq 7) `
         ("cursors=[{0},{1},{2}]" -f $d.documents[0].cursor, $d.documents[1].cursor, $d.documents[2].cursor)
-    Assert-Cond 'I06/重启：窗口几何还原（GetWindowRect == ini 记录）' `
+    Assert-Cond 'I06/重启：窗口几何还原（dump 逻辑几何 == ini 记录）' `
         ($d.window.x -eq $movedX -and $d.window.y -eq $movedY -and
          $d.window.width -eq ([int]$w['width']) -and $d.window.height -eq ([int]$w['height'])) `
         ("window=({0},{1},{2},{3}) ini=({4},{5})" -f $d.window.x, $d.window.y, $d.window.width, $d.window.height, $w['width'], $w['height'])

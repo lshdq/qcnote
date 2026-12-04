@@ -44,7 +44,8 @@ $ProgressPreference = 'SilentlyContinue'
 #   鼠标消息一律直投根弹出层（捕获语义：坐标按根层客户区解释，
 #   经 ClientToScreen→hitTest 跨层命中第二级条目）。
 #
-# 防扰约定：全程 --headless（主窗口离屏 -32000，弹出层随锚点离屏，
+# 防扰约定：全程 --headless（主窗口持久化形态为几何恢复后重停泊
+#   (320,20000)、从不 ShowWindow，弹出层随锚点离屏，
 #   无任务栏项、零前台抢占）；--userdir 隔离单实例域与用户数据。
 # =====================================================================
 
@@ -86,6 +87,7 @@ public class QcLineNumE2e {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr h, ref POINT p);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);  // flags: MONITOR_DEFAULTTONULL=0
     public struct RECT { public int Left, Top, Right, Bottom; }
     public struct POINT { public int X, Y; }
     public static List<IntPtr> WindowsOfPid(uint target, string cls) {
@@ -359,6 +361,11 @@ function Invoke-ToggleLineNumbers([System.Diagnostics.Process]$proc, [IntPtr]$ma
     $popups2 = Get-MenuPopups ([uint32]$proc.Id)
     $level2 = $popups[1]                       # 后展开的在枚举序尾部不稳，按列表第 2 个兜底
     foreach ($h in $popups2) { if ($h -ne $root) { $level2 = $h } }
+    # headless 停泊保护（判据：二级弹出层以主窗口停泊几何为锚同步离屏；
+    # 若删掉 src/main.cpp 重停泊或 setUnclampedForTest 接线应变红）。
+    # 注意：Assert-Cond 经 Write-Output 回报，函数内须以 $null = 抑制管道
+    # 泄漏，否则污染本函数的返回值
+    $null = Assert-Cond '菜单路径：二级弹出层离屏（MonitorFromWindow=NULL）' ([QcLineNumE2e]::MonitorFromWindow($level2, 0) -eq [IntPtr]::Zero)
     $lnPt = Get-MenuRowCenter $level2 $ViewRowLineNumbers $ViewMenuKinds $dpi
     Post-MenuClick $root $lnPt
     if (-not (Wait-MenuPopupCount ([uint32]$proc.Id) 0 5000)) { return $false }

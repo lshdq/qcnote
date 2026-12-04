@@ -1,11 +1,21 @@
-// qcnote 查找替换对话框（M3-B，B5）：基于 DialogHost 的视觉/模态模式扩展的
-// 专用输入对话框（E4：顶部对齐 y≈96、可拖动把手、边界约束）。
+// qcnote 查找替换对话框（M3-B，B5）：基于 DialogHost 的视觉模式扩展的专用
+// 输入对话框（E4：顶部对齐 y≈96、可拖动把手、边界约束）。
 //
 // 与 DialogHost 的关系：DialogHost 是「消息 + 按钮行」通用弹窗；本对话框
 // 需要输入控件（EDIT 子类化换肤）、复选框、状态行与常驻动作按钮（查找类
 // 对话框惯例：查找下一个/替换/全部替换不关闭对话框），交互模型不同，故
-// 复用 DialogHost 的窗口/模态循环/拖动/边界约束骨架（同视觉语言），自成
-// 窗口类。
+// 复用 DialogHost 的窗口/拖动/边界约束骨架（同视觉语言），自成窗口类。
+//
+// 非模态（需求-弹窗非模态化，U1）：open() 立即返回、不禁用宿主——打开期间
+// 可继续编辑/切换标签/使用菜单与快捷键（主循环全局快捷键按键盘归属：焦点在
+// 对话框内时不处理，A6）。生命周期 Closed →(open)→ Open →(close 或 WM_DESTROY)
+// → Closed，active_ 为唯一状态位：
+//   - 用户动作 close()（Esc/关闭按钮/Alt+F4）：结束拖动 → 移除 EDIT 子类化 →
+//     DestroyWindow（WM_DESTROY 为唯一资源释放点）→ 状态复位 → 最后经
+//     client_->OnClosed() 清高亮并归还焦点（DEC-009）；
+//   - WM_DESTROY 由宿主退出触发：静默释放资源，不回调、不 SetFocus。
+// 重复 open（已打开）：不重建、不覆盖用户输入，置前并聚焦输入框（组装层的
+// 「选区 → 查找串」更新见 A3：syncPatternInput）。
 //
 // 控件方案（决策）：
 // - 输入框 = 原生 EDIT 子控件（WS_CHILD|ES_AUTOHSCROLL，无 WS_BORDER），
@@ -115,11 +125,17 @@ public:
     // 客户端在启动时接线一次（对话框开/关态均可用——F3 关闭态跳转共用出口）
     void setClient(SearchDialogClient* client) { client_ = client; }
 
-    // 模态打开（预填由调用方先经客户端写入 pattern；此处读取并同步输入框）。
-    // focusReplace：Ctrl+H 聚焦替换框，Ctrl+F 聚焦查找框并全选
+    // 非模态打开（预填由调用方先经客户端写入 pattern；此处读取并同步输入框）：
+    // 立即返回，宿主保持可用。focusReplace：Ctrl+H 聚焦替换框，Ctrl+F 聚焦
+    // 查找框并全选。已打开时重复 open：不重建、不覆盖输入，置前并聚焦输入框。
     void open(HWND owner, bool focusReplace);
 
+    // 用户关闭（Esc 语义；幂等）：销毁窗口 → 状态复位 → client_->OnClosed()
+    //（清高亮 + 焦点回编辑器）。未打开时 no-op。
+    void close();
+
     bool active() const { return active_; }
+    HWND hwnd() const { return hwnd_; }  // 组装层判定键盘归属（A6）/自测定位
 
     // 跳转统一出口（对话框内 Enter/按钮/F3 与关闭态 F3/菜单共用；DEC-013）
     void doFindNext();
@@ -132,6 +148,15 @@ public:
     // 控制器状态变化刷新（内容变化/替换后；仅对话框打开时有可见效果）
     void refreshState();
 
+    // 查找框文本同步为客户端 pattern（A3：组装层把编辑器选区写入 pattern 后
+    // 调用，避免「输入框显示旧串、实际 pattern 已变」；未打开时 no-op）
+    void syncPatternInput(const std::wstring& pattern);
+
+    // 主题切换（组装层 ApplyThemeToWindowTree 调用；仅 active 时有效）：
+    // DWM 沉浸式暗色 + 重建 EDIT 背景画刷（contentBackground）+ 两个 EDIT
+    // 视觉样式类（DarkMode_Explorer）+ 整窗重绘
+    void onThemeChanged();
+
     // —— 测试钩子 ——
     HWND dialogWindowForTest() const { return hwnd_; }
     HWND findEditForTest() const { return findEdit_; }
@@ -139,7 +164,8 @@ public:
     RECT buttonRectForTest(int index) const;      // searchdialog_metrics::Button*
     RECT checkBoxRectForTest(int index) const;    // searchdialog_metrics::Check*
     const std::wstring& statusTextForTest() const { return statusText_; }
-    std::function<void()> onOpened;               // 自动化注入（打开后、循环前）
+    std::function<void()> onOpened;               // 自动化注入（创建/显示/焦点就位后同步
+                                                  // 触发随即返回；内部同步 close() 安全）
 
     // EDIT 子类化过程需要触发关闭/焦点循环（见 searchdialog.cpp）
     friend LRESULT CALLBACK SearchEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp,
@@ -151,8 +177,8 @@ private:
 
     void buildLayout();
     void paint();
-    void close();
     void endDrag();
+    void releaseResources();              // 资源唯一释放点（WM_DESTROY）+ close 幂等兜底
     RECT clampDialogRect(RECT r) const;
     void syncInputsFromClient();          // 打开时：输入框/复选 ← 客户端
     void onFindEdited();                  // 查找框 EN_CHANGE
@@ -164,6 +190,7 @@ private:
     void refreshStatusText();
     bool buttonEnabled(int idx) const;
     bool checkBoxEnabled(int idx) const;
+    bool firstJumpSelectsCurrent(const SearchDialogState& st);  // doFindNext/Prev 首跳口径
 
     SearchDialogClient* client_ = nullptr;
     HWND owner_ = nullptr;
@@ -174,8 +201,7 @@ private:
     HFONT bodyFont_ = nullptr;
     HBRUSH editBkBrush_ = nullptr;
     UINT dpi_ = 96;
-    bool active_ = false;
-    bool done_ = false;
+    bool active_ = false;      // 唯一状态位
     bool dragging_ = false;
     POINT dragOrigin_{};
     int hoverItem_ = -1;   // -1 无；0..4 复选、5..9 按钮

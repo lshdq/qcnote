@@ -1,6 +1,14 @@
 // qcnote 字体对话框（编辑区字体与字号设置，子任务 B）：复用 NumberingDialog
-// 的窗口/模态循环/把手拖动/边界约束/DPI/主题换肤骨架（本任务有意复制骨架而
-// 非抽取公共基类——见需求「非目标」，保留为后续重构项）。
+// 的窗口/把手拖动/边界约束/DPI/主题换肤骨架（本任务有意复制骨架而非抽取
+// 公共基类——见需求「非目标」，保留为后续重构项）。
+//
+// 非模态（需求-弹窗非模态化，U1）：open(owner, prefill, onClosed) 立即返回、
+// 不禁用宿主；确定 → onClosed(true, sel)（族名为枚举拼写），取消/Esc →
+// onClosed(false, …) 不生效。生命周期 Closed →(open)→ Open →(close 或
+// WM_DESTROY)→ Closed，active_ 为唯一状态位：用户动作 close() 销毁窗口
+//（WM_DESTROY 为唯一资源释放点）→ 状态复位 → 最后触发回调（按值捕获、回调
+// 内不得运行嵌套消息循环）；WM_DESTROY 由宿主退出触发时静默释放、不回调。
+// 重复 open（已打开）：不重建、不覆盖输入、不替换回调，置前并聚焦首个输入框。
 //
 // 控件方案（原生组合框）：
 // - 字体/大小两行 = 原生 COMBOBOX 子控件（CBS_DROPDOWN | CBS_AUTOHSCROLL |
@@ -118,11 +126,22 @@ public:
     FontDialog(const FontDialog&) = delete;
     FontDialog& operator=(const FontDialog&) = delete;
 
-    // 模态显示；预填 sel；true = 确定并写回（族名为枚举拼写）；false = 取消/
-    // Esc（sel 不被写回）
-    bool showModal(HWND owner, FontSelection& sel);
+    // 非模态打开（预填 prefill）：立即返回，宿主保持可用。确定 →
+    // onClosed(true, sel)（族名为枚举拼写，字号已校验）；取消/Esc →
+    // onClosed(false, FontSelection{})。已打开时重复 open：不重建、不覆盖输入、
+    // 不替换回调，置前并聚焦字体框。
+    void open(HWND owner, const FontSelection& prefill,
+              std::function<void(bool accepted, const FontSelection& sel)> onClosed);
+
+    // 用户关闭（取消语义：accepted=false；幂等）。未打开时 no-op。
+    void close();
 
     bool active() const { return active_; }
+    HWND hwnd() const { return hwnd_; }  // 组装层判定键盘归属（A6）/自测定位
+
+    // 主题切换（组装层 ApplyThemeToWindowTree 调用；仅 active 时有效）：
+    // DWM 沉浸式暗色 + 收起下拉 + 两个组合框主题类（DarkMode_CFD）+ 整窗重绘
+    void onThemeChanged();
 
     // —— 测试钩子（对齐 NumberingDialog 命名惯例）——
     HWND dialogWindowForTest() const { return hwnd_; }
@@ -136,7 +155,8 @@ public:
     int listSelectedForTest() const;                       // 展开中组合框 CB_GETCURSEL（-1 无）
     int listItemCountForTest() const;                      // 展开中组合框 CB_GETCOUNT（-1 无）
     std::wstring listItemForTest(int index) const;         // 展开中组合框第 index 项
-    std::function<void()> onOpened;                        // 自动化注入（打开后、循环前）
+    std::function<void()> onOpened;                        // 自动化注入（创建/显示/焦点就位后同步
+                                                          // 触发随即返回；内部同步 close() 安全）
 
 private:
     static LRESULT CALLBACK DialogWndProc(HWND, UINT, WPARAM, LPARAM);
@@ -144,10 +164,11 @@ private:
 
     void buildLayout();
     void paint();
-    void close();
+    void finish(bool accepted, const FontSelection& sel);  // 用户关闭序列（销毁 → 回调）
     void endDrag();
+    void releaseResources();  // 资源唯一释放点（WM_DESTROY）+ close 幂等兜底
     RECT clampDialogRect(RECT r) const;
-    void accept();                 // 确定：校验 → 写回关闭 / 报错不关闭
+    void accept();                 // 确定：校验 → 关闭并回调 / 报错不关闭
     void activateButton(int idx);  // 按钮/键盘触发统一出口
     void setFocusItem(int idx, bool showFocusVisual);
     void moveFocus(int delta);
@@ -184,9 +205,8 @@ private:
         ScopedPreviewFont& operator=(const ScopedPreviewFont&) = delete;
     } previewFont_;
     UINT dpi_ = 96;
-    bool active_ = false;
-    bool done_ = false;
-    bool result_ = false;       // showModal 返回值（确定 true）
+    bool active_ = false;      // 唯一状态位
+    std::function<void(bool accepted, const FontSelection& sel)> onClosed_;  // 关闭回调
     bool dragging_ = false;
     POINT dragOrigin_{};
     int hoverItem_ = -1;    // 2/3 按钮
@@ -195,8 +215,8 @@ private:
     bool focusVisible_ = false;
     bool statusIsError_ = false;
     int enChangeGuard_ = 0;       // >0 时程序性 SetWindowText 不触发预览/展开
-    FontSelection accepted_{};    // 确定时暂存（showModal 返回前写回调用方 sel）
-    std::vector<std::wstring> families_;  // 每次 showModal 枚举一次
+    FontSelection accepted_{};    // 确定时暂存（close 前经回调写回调用方）
+    std::vector<std::wstring> families_;  // 每次 open 枚举一次
     std::wstring previewFamily_;  // 预览有效族名（列表高亮实时驱动）
     int previewSizePt_ = 11;      // 预览有效字号
     std::wstring statusText_;

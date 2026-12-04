@@ -328,6 +328,13 @@ void EditorHost::applyThemeColors(HWND sci) {
     send(SCI_INDICSETSTYLE, kIndicatorSearchCurrent, INDIC_BOX);
     send(SCI_INDICSETFORE, kIndicatorSearchCurrent,
          static_cast<LPARAM>(ui::ToColorRef(pal.searchMatchBorder)));
+    // 选区同文高亮 indicator 10（需求-选区相同文本高亮）：ROUNDBOX + 选区色
+    // + 0x55 alpha（VS Code 同款约 1/3 透明度；两主题均可辨且与橙黄查找匹配
+    // 区分；绘制逻辑见 SelectionHighlighter）
+    send(SCI_INDICSETSTYLE, kIndicatorSelectionOccurrence, INDIC_ROUNDBOX);
+    send(SCI_INDICSETFORE, kIndicatorSelectionOccurrence,
+         static_cast<LPARAM>(ui::ToColorRef(pal.selectionBackground)));
+    send(SCI_INDICSETALPHA, kIndicatorSelectionOccurrence, 0x55);
 }
 
 // —— 编辑区字体全局切换（需求-字体设置）——
@@ -497,6 +504,7 @@ void EditorHost::loadFromDocument(Entry& e) {
     // 陈旧端点差值误判为「选区变化」触发多余刷新
     e.lastSelStart = SendMessageW(e.hwnd, SCI_GETSELECTIONSTART, 0, 0);
     e.lastSelEnd = SendMessageW(e.hwnd, SCI_GETSELECTIONEND, 0, 0);
+    e.lastSelCount = SendMessageW(e.hwnd, SCI_GETSELECTIONS, 0, 0);
     SendMessageW(e.hwnd, SCI_SETSAVEPOINT, 0, 0);  // 装载态 == 基线（干净）
     updateLineNumberWidth(e.hwnd);  // 行数已变：宽度自适应兜底（不依赖通知路径）
     e.loading = false;
@@ -840,7 +848,9 @@ bool EditorHost::handleNotify(const NMHDR* hdr) {
         // 一次采样（此前本分支无条件 onCursorChanged + metadata 链 → 每帧双
         // 采样，F3b 根因）。
         // 保底：位置不变而主选区端点变化时 metadata 链不触发（selectedChars
-        // 会滞留），仅此场景直连一次 onCursorChanged 补采样，不与链路叠加
+        // 会滞留），直连一次 onCursorChanged 补采样。selChanged 并入选区数后，
+        // 仅选区数变化（端点不变，如 Ctrl+D 追加/Esc 收缩）也会走到这里：比
+        // 旧行为多一次幂等刷新（挂接方自行幂等）
         if (e->doc) {
             const int pos = static_cast<int>(
                 SendMessageW(e->hwnd, SCI_GETCURRENTPOS, 0, 0));
@@ -848,12 +858,23 @@ bool EditorHost::handleNotify(const NMHDR* hdr) {
             const LRESULT selStart =
                 SendMessageW(e->hwnd, SCI_GETSELECTIONSTART, 0, 0);
             const LRESULT selEnd = SendMessageW(e->hwnd, SCI_GETSELECTIONEND, 0, 0);
-            const bool selChanged =
-                selStart != e->lastSelStart || selEnd != e->lastSelEnd;
+            const LRESULT selCount =
+                SendMessageW(e->hwnd, SCI_GETSELECTIONS, 0, 0);
+            const bool selChanged = selStart != e->lastSelStart ||
+                                    selEnd != e->lastSelEnd ||
+                                    selCount != e->lastSelCount;
             e->lastSelStart = selStart;
             e->lastSelEnd = selEnd;
+            e->lastSelCount = selCount;
+            // 选区同文高亮挂点（需求-选区相同文本高亮）：主选区端点变化即
+            // 触发（含取消选区——端点归一后仍是变化）；选区集合数变化同样
+            // 触发（多光标 Ctrl+D 追加 / Esc 收缩端点可能不变，TC-S04/S05）；
+            // 挂接方自行幂等
+            if (selChanged && onSelectionChanged) {
+                onSelectionChanged(e->doc);
+            }
             if (!changed && selChanged && onCursorChanged) {
-                onCursorChanged(e->doc);
+                onCursorChanged(e->doc);  // 保底（端点或选区数变化；见上注释）
             }
         }
         return true;

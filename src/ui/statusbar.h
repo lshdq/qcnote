@@ -1,12 +1,15 @@
 // qcnote 状态栏（M2-B，E3）：客户区底部条（statusBarBackground）。
 //
-// 字段（旧 QML StatusBar.qml 对等，显隐语义一致）：
-//   行 N，列 M（无文档「行 —，列 —」）｜已选 N 字符（有选区时）｜
+// 字段（旧 QML StatusBar.qml 对等，显隐语义一致；布局为需求-状态栏路径
+// 居左布局：路径居左、其余全部居右）：
+//   左：文件完整路径（超长经 StatusElidePathHead 头部省略：保留文件名与
+//   尽可能多的尾部目录，悬停 tooltip 显示完整路径；吃右组之外的剩余宽度、
+//   无上限，与右组之间至少 GroupGap 空白，段矩形贴合省略后的显示文本）
+//   右：行 N，列 M（无文档「行 —，列 —」）｜已选 N 字符（有选区时）｜
 //   [光标 ×N（多光标 >1 时；B4 前占位恒不显示）]｜共 N 字符（有文档时）｜
-//   ……弹性空档……｜语言（代码着色 T3：如「Python」；纯文本显示「纯文本」；
-//   无文档隐藏——右组最右段，VS Code 同位）｜编码（UTF-8 / UTF-8 BOM / GBK）｜
-//   换行风格（LF/CRLF）｜文件完整路径（超长经 StatusElidePathHead 头部省略：
-//   保留文件名与尽可能多的尾部目录，悬停 tooltip 显示完整路径）
+//   换行风格（LF/CRLF）｜编码（UTF-8 / UTF-8 BOM / GBK）｜语言（代码着色
+//   T3：如「Python」；纯文本显示「纯文本」；无文档隐藏——右组最右段贴
+//   右边距，VS Code 同位）；右组各段按自然宽完整显示，不被路径挤压
 // 字体小号 textSecondary（旧 QML pointSize 9 → 12px@96dpi）。
 // 文本构建为纯函数（BuildStatusTexts，单测覆盖）；布局测量/绘制/tooltip 为组件。
 #pragma once
@@ -29,9 +32,9 @@ constexpr int Height = 28;       // 旧 QML implicitHeight 28
 constexpr int MarginH = 10;      // 左右边距（旧 QML leftMargin/rightMargin 10）
 constexpr int Spacing = 16;      // 字段间距（旧 QML RowLayout spacing 16）
 constexpr int FontPixelSize = 12; // 9pt ≈ 12px@96dpi
-constexpr int PathMaxWidth = 480; // 路径段最大宽（逻辑像素；需求-路径显示与提示定位
-                                  // 优化：320 → 480，随 DPI 缩放，且让路径吃剩余
-                                  // 空间、不挤压其他段，见决策 A1）
+constexpr int GroupGap = 24;     // 左路径段与右组之间最小空白（逻辑像素，随 DPI
+                                  // 缩放；需求-状态栏路径居左布局，决策 A2：
+                                  // 比字段间距 16 略大，两组可辨又不空旷）
 constexpr int TooltipDelayMs = 400; // 路径 tooltip 延迟（旧 QML ToolTip.delay 400）
 
 }  // namespace statusbar_metrics

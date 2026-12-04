@@ -223,6 +223,7 @@ add_executable(qcnote WIN32
     src/editor/scintillaedit.cpp
     src/editor/multicursorcontroller.cpp
     src/editor/searchcontroller.cpp
+    src/editor/selectionhighlighter.cpp
     src/qcnote.rc
 )
 # MSVC 19.51（VS2026）无 /std:c++23 开关（仅 c++14/17/20/latest）；

@@ -179,6 +179,11 @@ public:
     // —— 测试钩子（自动化驱动：菜单级数/根弹出层窗口句柄）——
     int openLevelCountForTest() const { return static_cast<int>(levels_.size()); }
     HWND rootPopupForTest() const { return levels_.empty() ? nullptr : levels_[0].hwnd; }
+    // --headless 测试形态（组装层接线）：主窗口停泊屏幕外防 owner 锚定弹层闪现
+    //（最终复审应改-N1），此时跳过工作区钳制——否则根/子级会被拉回屏幕内
+    //（子级钳到工作区底缘后与离屏父级相距上万像素，跨进程驱动的坐标换算
+    // 亦会溢出）。仅测试形态生效，正常形态钳制行为不变
+    void setUnclampedForTest(bool on) { unclamped_ = on; }
 
     // 内部使用：弹出层窗口过程（注册窗口类时引用）
     static LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -205,6 +210,7 @@ private:
     void cleanupSession();
 
     // 交互
+    bool unclamped_ = false;  // setUnclampedForTest：跳过工作区钳制（headless）
     void setSelected(int levelIdx, int itemIdx);
     void clearAllSelection();
     void moveSelection(int dir);

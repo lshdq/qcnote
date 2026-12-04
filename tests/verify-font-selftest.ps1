@@ -26,7 +26,7 @@ $ProgressPreference = 'SilentlyContinue'
 #   TC-054 着色不丢：.py 等价路径（内容 "def" + 语言命令钩子 106=Python，
 #     与 verify-syntax-selftest.ps1 同款等价链路）关键字槽 SCE_P_WORD(5)
 #     SCI_STYLEGETFORE 切字体前后相等（浅色 == #0000FF）。
-#   TC-051 对话框应用：WM_APP+7 wParam=8 打开对话框（必须 Post——模态）→
+#   TC-051 对话框应用：WM_APP+7 wParam=8 打开对话框（Post 投递——非模态下
 #     按 GWLP_ID(100/101) 定位两 COMBOBOX 及其内嵌 Edit（WM_GETTEXT 核对
 #     预填）→ WM_SETTEXT 写入新值（原生组合框：WM_SETTEXT 不触发自动展开，
 #     仅在 CB_GETDROPPEDSTATE 为真时才补发 Esc 收起，防止误取消）→
@@ -34,8 +34,11 @@ $ProgressPreference = 'SilentlyContinue'
 #   TC-052 新文档继承：确定后 NewDocument → 新编辑器继承新字体。
 #   TC-058 持久化往返：WM_CLOSE 热退出 → ini [editor] fontName/fontSize →
 #     重启恢复 dump + SCI 双口径一致（含草稿恢复的未命名文档）。
-#   TC-056 UiLocked：对话框模态期间主窗口 WM_CLOSE 被拒绝（进程/主窗口仍在）；
-#     关对话框后再 WM_CLOSE 正常热退出。
+#   TC-M18 非模态（原 TC-056 改写）：字体对话框打开期间 uiLocked=false、
+#     mainEnabled=true、dialogs.font=true；GDI 口径为「对话框打开期间自身占用
+#     GDI 属正常，Esc 关闭后回落至基线」；关闭对话框后主窗口 WM_CLOSE 热退出
+#     正常（退出码 0）。「对话框打开期间 WM_CLOSE 直接热退出」由
+#     verify-font-draft-close-e2e.ps1 覆盖（累计总审 R4：名实相符）。
 #   TC-057 欢迎页可用：无文档态开对话框设字体 → NewDocument 继承。
 #   TC-059 旧 ini 前向兼容：完整用户目录（含草稿）剥离 font 两键 → 启动
 #     默认 Consolas/11、文档正常恢复。
@@ -52,9 +55,11 @@ $ProgressPreference = 'SilentlyContinue'
 #     字体键仍为改前值（未被取消值污染）。
 #
 # 防扰约定（项目 AGENTS.md 测试防扰约定）：全程 --headless——主窗口完全不
-#   显示并停泊 -32000（TOOLWINDOW 无任务栏按钮），对话框/弹出层以主窗口
-#   几何为锚同步离屏（src/main.cpp headless 停泊段），背景进程不抢前台，
-#   全程零前台抢占；--userdir 隔离单实例域与用户数据。
+#   显示并停泊 -32000（TOOLWINDOW 无任务栏按钮；会话几何恢复后重停泊，
+#   最终停泊坐标 (320,20000)，src/main.cpp headless 停泊段 +
+#   RestoreAtStartup 重停泊），对话框/弹出
+#   层以主窗口几何为锚全程同步离屏，背景进程不抢前台，全程零前台抢占；
+#   --userdir 隔离单实例域与用户数据。
 #
 # 字体对话框跨进程驱动序列依据（src/ui/fontdialog.cpp，原生组合框口径）：
 #   - COMBOBOX 子控件 ID：字体=100、大小=101（GWLP_ID 读取，免依赖枚举
@@ -108,8 +113,10 @@ public class QcFontE2e {
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+[DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);  // flags: MONITOR_DEFAULTTONULL=0
     [DllImport("user32.dll")] public static extern IntPtr GetWindowLongPtrW(IntPtr h, int idx);
     // 跨进程 SCI_STYLEGETFONT：在目标进程内分配缓冲区，避免传本进程指针
+    [DllImport("user32.dll")] public static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
     [DllImport("kernel32.dll")] public static extern IntPtr VirtualAllocEx(IntPtr h, IntPtr addr, IntPtr size, uint type, uint protect);
     [DllImport("kernel32.dll")] public static extern bool VirtualFreeEx(IntPtr h, IntPtr addr, IntPtr size, uint type);
     [DllImport("kernel32.dll")] public static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, byte[] buf, IntPtr size, out IntPtr read);
@@ -249,6 +256,10 @@ function Wait-Scintilla([IntPtr]$main, [int]$timeoutMs = 10000) {
 function Send-Command([IntPtr]$main, [int]$code) {
     [QcFontE2e]::Send($main, $MSG_COMMAND, [IntPtr]$code, [IntPtr]::Zero) | Out-Null
     Start-Sleep -Milliseconds 150
+}
+function Get-GdiObjects([System.Diagnostics.Process]$proc) {
+    # GR_GDIOBJECTS(0)：目标进程当前 GDI 对象数（TC-M18 打开前后对比）
+    return [QcFontE2e]::GetGuiResources($proc.Handle, 0)
 }
 function Stop-App([System.Diagnostics.Process]$proc, [IntPtr]$main) {
     # WM_CLOSE：热退出（PersistenceActive 下 PersistSessionNow 落盘会话）
@@ -400,8 +411,8 @@ function Post-Key([IntPtr]$hwnd, [int]$vk) {
 }
 function Open-FontDialog([System.Diagnostics.Process]$proc, [IntPtr]$main) {
     # = 菜单「视图▸字体…」同一 RouteCommand 路径（命令钩子 wParam=8）。
-    # 模态对话框：必须 Post 不能 Send（模态循环在处理中开启，Send 会阻塞
-    # 调用方直到对话框关闭）。
+    # 非模态化后 Send 亦可，保留 Post 投递既有口径（命令钩子打开对话框，
+    # 不依赖对话框消息循环）。
     [QcFontE2e]::PostMessage($main, $MSG_COMMAND, [IntPtr]8, [IntPtr]::Zero) | Out-Null
     $dlg = Wait-DialogPresent ([uint32]$proc.Id)
     if ($dlg -eq [IntPtr]::Zero) { throw '打开字体对话框超时（QcnoteFontDialog 未出现）' }
@@ -441,7 +452,7 @@ function Invoke-FontDialogApply([System.Diagnostics.Process]$proc, [IntPtr]$main
     if (-not (Wait-DialogAbsent ([uint32]$proc.Id) 5000)) {
         throw 'Enter 后对话框未关闭（校验未通过或事件未到达）'
     }
-    Start-Sleep -Milliseconds 200   # showModal 出口 → RouteCommand setFont 完成
+    Start-Sleep -Milliseconds 200   # 对话框关闭 → RouteCommand setFont 完成
     return $prefill
 }
 
@@ -499,6 +510,11 @@ function Invoke-MenuOpenFontDialog([System.Diagnostics.Process]$proc, [IntPtr]$m
     $popups2 = Get-MenuPopups ([uint32]$proc.Id)
     $level2 = $popups[1]
     foreach ($h in $popups2) { if ($h -ne $root) { $level2 = $h } }
+    # headless 停泊保护（判据：二级弹出层以主窗口停泊几何为锚同步离屏；
+    # 若删掉 src/main.cpp 重停泊或 setUnclampedForTest 接线应变红）。
+    # 注意：Assert-Cond 经 Write-Output 回报，函数内须以 $null = 抑制管道
+    # 泄漏，否则污染本函数的返回值
+    $null = Assert-Cond '菜单驱动前置：二级弹出层离屏（MonitorFromWindow=NULL）' ([QcFontE2e]::MonitorFromWindow($level2, 0) -eq [IntPtr]::Zero)
     Post-MenuClick $root (Get-MenuRowCenter $level2 $ViewRowFont $ViewMenuKinds $dpi)
     if (-not (Wait-MenuPopupCount ([uint32]$proc.Id) 0 5000)) { throw '点击字体…后弹出层未关闭' }
     Start-Sleep -Milliseconds 150
@@ -806,17 +822,29 @@ try {
     $dump63 = Get-DumpJson $mainF
     Assert-Cond 'TC-063 取消后 dump.font 不变（仍 Consolas/11）' (($dump63.font.family -eq $DefaultFamily) -and ($dump63.font.size -eq $DefaultSize)) "family='$($dump63.font.family)' size=$($dump63.font.size)"
 
-    # ---- TC-056：UiLocked——对话框模态期间主窗口 WM_CLOSE 被拒绝 ----
+    # ---- TC-M18：字体对话框非模态（原 TC-056 改写）----
+    # 打开期间 uiLocked=false、mainEnabled=true、dialogs.font=true；GDI 对象数
+    # 打开前采基线，对话框打开期间自身占用 GDI 属正常；Esc 关闭后回落至
+    # 基线（无泄漏）；关闭对话框后 WM_CLOSE 热退出正常（退出码 0）。
+    # 「对话框打开期间 WM_CLOSE」场景由 verify-font-draft-close-e2e.ps1 覆盖
+    # （累计总审 R4：此前此处断言标签写「打开期间」但实际已 Esc 关闭）。
+    $gdiBase56 = Get-GdiObjects $appF
     $dlg56 = Open-FontDialog $appF $mainF
-    [QcFontE2e]::PostMessage($mainF, $WM_CLOSE_MSG, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
-    Start-Sleep -Milliseconds 800
-    $locked56 = (-not $appF.HasExited) -and `
-        ([QcFontE2e]::WindowsOfPid([uint32]$appF.Id, 'QcnoteMainWindow').Count -gt 0)
-    Assert-Cond 'TC-056 对话框模态中主窗口 WM_CLOSE 被拒绝（进程与主窗口仍在）' $locked56 "exited=$($appF.HasExited)"
+    $dump56 = Get-DumpJson $mainF
+    Assert-Cond 'TC-M18 对话框打开期间 uiLocked=false 且主窗口可用（mainEnabled=true）' `
+        ($null -ne $dump56 -and $null -ne $dump56.dialogs -and
+         (-not $dump56.dialogs.uiLocked) -and $dump56.dialogs.mainEnabled) `
+        "uiLocked=$($dump56.dialogs.uiLocked) mainEnabled=$($dump56.dialogs.mainEnabled)"
+    Assert-Cond 'TC-M18 dump.dialogs.font=true（字体对话框在开）' `
+        ($null -ne $dump56.dialogs -and $dump56.dialogs.font) "font=$($dump56.dialogs.font)"
     $escOk56 = Close-FontDialogByEsc ([uint32]$appF.Id) $dlg56
-    Assert-Cond 'TC-056 Esc 关闭对话框' ($escOk56) ''
-    Stop-App $appF $mainF   # 对话框关闭后再 WM_CLOSE → 热退出（内部断言退出时限）
-    Assert-Cond 'TC-056 关对话框后 WM_CLOSE 正常退出' ($appF.HasExited) "exitCode=$($appF.ExitCode)"
+    Assert-Cond 'TC-M18 Esc 关闭对话框' ($escOk56) ''
+    $gdiAfter56 = Get-GdiObjects $appF
+    Assert-Cond 'TC-M18 Esc 关闭后 GDI 对象数回落至基线' ($gdiAfter56 -eq $gdiBase56) `
+        "before=$gdiBase56 after=$gdiAfter56"
+    Stop-App $appF $mainF   # 非模态：WM_CLOSE 直接热退出（内部断言退出时限）；对话框已 Esc 关闭
+    Assert-Cond 'TC-M18 关闭对话框后热退出正常（退出码 0；打开期间退出见 font-draft-close e2e）' `
+        ($appF.HasExited -and $appF.ExitCode -eq 0) "exitCode=$($appF.ExitCode)"
 
     Assert-Cond 'TC-063 退出落盘 ini 字体键仍为改前值' `
         (((Get-IniEditorValue $iniF 'fontName') -eq $DefaultFamily) -and ((Get-IniEditorValue $iniF 'fontSize') -eq '11')) `

@@ -1,6 +1,15 @@
 // qcnote 插入编号对话框（列模式填充编号，任务B）：复用 SearchDialog 的
-// 窗口/模态循环/拖动/边界约束/DPI/主题换肤骨架（DEC-003）精简而成的参数
-// 输入对话框。
+// 窗口/拖动/边界约束/DPI/主题换肤骨架（DEC-003）精简而成的参数输入对话框。
+//
+// 非模态（需求-弹窗非模态化，U1）：open(owner, onClosed) 立即返回、不禁用宿主；
+// 确定 → onClosed(true, params)（params 为用户值，已记忆 DEC-005），取消/Esc →
+// onClosed(false, …) 不写回、不记忆。多光标的重新校验由组装层在回调内按当时
+// 的活动编辑器完成（A2：不满足则不填充仅关闭）。生命周期 Closed →(open)→
+// Open →(close 或 WM_DESTROY)→ Closed，active_ 为唯一状态位：用户动作 close()
+// 销毁窗口（WM_DESTROY 为唯一资源释放点）→ 状态复位 → 最后触发回调（按值
+// 捕获、回调内不得运行嵌套消息循环）；WM_DESTROY 由宿主退出触发时静默释放、
+// 不回调。重复 open（已打开）：不重建、不覆盖输入、不替换回调，置前并聚焦首个
+// 输入框。
 //
 // 控件方案（与 SearchDialog 同源）：
 // - 输入框 = 原生 EDIT 子控件（WS_CHILD|ES_AUTOHSCROLL，无 WS_BORDER；
@@ -87,11 +96,21 @@ public:
     NumberingDialog(const NumberingDialog&) = delete;
     NumberingDialog& operator=(const NumberingDialog&) = delete;
 
-    // 模态显示；true = 确定（params 写回用户值 + 进程内记忆），false = 取消/
-    // Esc（params 不被写回、不记忆中间态）
-    bool showModal(HWND owner, NumberingParams& params);
+    // 非模态打开：立即返回，宿主保持可用。确定 → onClosed(true, params)
+    //（params 为用户值 + 进程内记忆）；取消/Esc → onClosed(false, …)（不写回、
+    // 不记忆中间态）。已打开时重复 open：不重建、不覆盖输入、不替换回调，置前
+    // 并聚焦起始值框。
+    void open(HWND owner, std::function<void(bool accepted, const NumberingParams& params)> onClosed);
+
+    // 用户关闭（取消语义：accepted=false；幂等）。未打开时 no-op。
+    void close();
 
     bool active() const { return active_; }
+    HWND hwnd() const { return hwnd_; }  // 组装层判定键盘归属（A6）/自测定位
+
+    // 主题切换（组装层 ApplyThemeToWindowTree 调用；仅 active 时有效）：
+    // DWM 沉浸式暗色 + 重建 EDIT 背景画刷 + 两个 EDIT 视觉样式类 + 整窗重绘
+    void onThemeChanged();
 
     // —— 测试钩子（对齐 SearchDialog 命名惯例）——
     HWND dialogWindowForTest() const { return hwnd_; }
@@ -100,7 +119,8 @@ public:
     RECT buttonRectForTest(int index) const;   // 0=确定 1=取消
     RECT checkBoxRectForTest() const;
     const std::wstring& statusTextForTest() const { return statusText_; }
-    std::function<void()> onOpened;            // 自动化注入（打开后、循环前）
+    std::function<void()> onOpened;            // 自动化注入（创建/显示/焦点就位后同步
+                                              // 触发随即返回；内部同步 close() 安全）
 
     // EDIT 子类化过程需要触发确定/关闭/焦点循环（见 numberingdialog.cpp）
     friend LRESULT CALLBACK NumberingEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp,
@@ -113,10 +133,11 @@ private:
 
     void buildLayout();
     void paint();
-    void close();
+    void finish(bool accepted, const NumberingParams& params);  // 用户关闭序列（销毁 → 回调）
     void endDrag();
+    void releaseResources();  // 资源唯一释放点（WM_DESTROY）+ close 幂等兜底
     RECT clampDialogRect(RECT r) const;
-    void accept();               // 确定：校验 → 写回+记忆关闭 / 报错不关闭
+    void accept();               // 确定：校验 → 记忆并关闭回调 / 报错不关闭
     void toggleCheckBox();
     void activateButton(int idx);  // 按钮/键盘触发统一出口
     void setFocusItem(int idx, bool showFocusVisual);
@@ -130,9 +151,8 @@ private:
     HFONT bodyFont_ = nullptr;
     HBRUSH editBkBrush_ = nullptr;
     UINT dpi_ = 96;
-    bool active_ = false;
-    bool done_ = false;
-    bool result_ = false;       // showModal 返回值（确定 true）
+    bool active_ = false;      // 唯一状态位
+    std::function<void(bool accepted, const NumberingParams& params)> onClosed_;  // 关闭回调
     bool dragging_ = false;
     POINT dragOrigin_{};
     int hoverItem_ = -1;    // -1 无；2 复选、3/4 按钮（与 focusItem 同轴）
@@ -141,7 +161,7 @@ private:
     bool focusVisible_ = false;
     bool padZero_ = false;      // 复选框状态（打开时自记忆预填）
     bool statusIsError_ = false;
-    NumberingParams accepted_{};  // 确定时暂存（showModal 返回前写回调用方 params）
+    NumberingParams accepted_{};  // 确定时暂存（经回调交付调用方）
     // 布局（设备像素）
     RECT header_{}, startLabel_{}, startEditRect_{}, stepLabel_{}, stepEditRect_{};
     RECT checkBox_{}, statusRect_{}, buttons_[2]{};

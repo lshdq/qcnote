@@ -50,6 +50,11 @@ try {
             foreach ($line in Get-Content $result) { Write-Output $line }
             $last = (Get-Content $result | Select-Object -Last 1)
             if ($last -notmatch 'overall: PASS') { $fail = $true }
+            # 崩溃退出不漏判：结果文件写齐后仍须正常退出（退出码 0）
+            if ($proc.ExitCode -ne 0) {
+                Write-Output ("[FAIL] selftest 异常退出（退出码 {0}）" -f $proc.ExitCode)
+                $fail = $true
+            }
         }
     }
 }

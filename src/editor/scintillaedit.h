@@ -89,6 +89,10 @@ struct FontSpec {
 // Scintilla IME 内部使用，均避开）——
 constexpr int kIndicatorSearchMatch = 8;    // 全部匹配底色（ROUNDBOX + alpha）
 constexpr int kIndicatorSearchCurrent = 9;  // 当前匹配描边（BOX）
+// 选区相同文本高亮底色（需求-选区相同文本高亮；ROUNDBOX + selectionBackground
+// 色 + 0x55 alpha，约 1/3 透明度与选区实底区分）。配置在 applyThemeColors，
+// 绘制在 SelectionHighlighter（src/editor/selectionhighlighter.h）
+constexpr int kIndicatorSelectionOccurrence = 10;
 
 // —— Scintilla margin 槽位分配（每实例固定，见 configure）——
 constexpr int kMarginLineNumber = 0;  // 行号边（SC_MARGIN_NUMBER；宽度随行数位数自适应 + 左边距 P）
@@ -192,6 +196,10 @@ public:
     // —— 挂接点（组装层）——
     std::function<void(core::Document*)> onUserEdited;   // 用户编辑已回写 Document
     std::function<void(core::Document*)> onCursorChanged; // 光标/选区变化（状态栏刷新）
+    // 主选区端点变化时触发（SCN_UPDATEUI 的 selChanged 判定，onCursorChanged
+    // 保底逻辑并存、行为不变）。选区同文高亮挂点：组装层接
+    // SelectionHighlighter::refresh（选区移动/取消/撤销重做后实时更新高亮）
+    std::function<void(core::Document*)> onSelectionChanged;
     // 实例窗口创建/销毁（M3-B：组装层挂多光标子类化等按窗口处理的组件）
     std::function<void(HWND)> onWindowCreated;
     std::function<void(HWND)> onWindowDestroyed;
@@ -212,6 +220,11 @@ private:
         // 触发，需凭此差值直连一次状态栏刷新（F3b 保底，见 handleNotify）
         LRESULT lastSelStart = -1;
         LRESULT lastSelEnd = -1;
+        // 上次采样的选区集合数（-1 = 未采样）：多光标 Esc 收缩可保持主选区端点
+        // 不变而数量 2→1（multicursorCollapse 保留最末选区），仅凭端点差值判不
+        // 出变化；选区同文高亮（需求-选区相同文本高亮）需要该翻转触发恢复重绘
+        //（TC-S05），见 handleNotify 的 selChanged 判定
+        LRESULT lastSelCount = -1;
     };
 
     Entry* find(core::Document* doc);

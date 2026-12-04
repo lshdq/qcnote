@@ -7,6 +7,8 @@
 #include "pcre2.h"
 
 #include <cstdint>
+#include <cstring>   // memcmp
+#include <memory>    // unique_ptr<char[]>
 #include <string_view>
 
 namespace core {
@@ -28,6 +30,13 @@ bool isAsciiWordChar(char c) {
 
 bool isAsciiDigit(char c) {
     return c >= '0' && c <= '9';
+}
+
+// ASCII 大小写折叠（仅 A-Z → a-z；其余字节——含 UTF-8 多字节序列的每个字节——
+// 原样保留）。选区同文高亮的字节级扫描用（决策 A5：仅 ASCII 折叠，非 ASCII
+// 大小写对按字节精确匹配）。
+char foldAsciiLower(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 }
 
 // 无效首字节 → 1（按单字节字符推进，与内容契约的 U+FFFD 呈现一一对应）；
@@ -88,7 +97,11 @@ CompiledPattern compilePattern(const std::string& pattern, const SearchOptions& 
     uint32_t flags = PCRE2_UTF;  // UTF-8 subject；不启用 PCRE2_UCP（\b/\w 保持
                                  // ASCII 词字符口径，与旧版 Qt 默认语义一致）
     if (!options.matchCase)
-        flags |= PCRE2_CASELESS;  // ASCII 简单折叠（中文无大小写不受影响）
+        // PCRE2_CASELESS：ASCII 简单折叠，且 UTF 模式下非 ASCII 大小写对（Ä/ä、
+        // 西里尔、希腊等）同样折叠（实测确认；UCP 只影响 \d/\w/\b）。中文无
+        // 大小写不受影响。注意：选区同文高亮的字节级扫描仅折叠 ASCII（A5），
+        // 与此处的非 ASCII 口径不同
+        flags |= PCRE2_CASELESS;
     cp.code = pcre2_compile(reinterpret_cast<PCRE2_SPTR>(expr.data()),
                             static_cast<PCRE2_SIZE>(expr.size()), flags, &cp.errorcode,
                             &cp.erroroffset, nullptr);
@@ -354,6 +367,127 @@ ReplaceResult searchReplaceAll(const std::string& content, const std::string& pa
     rr.newContent = std::move(out);
     rr.replacedCount = replaced;
     return rr;
+}
+
+// ==================== 选区同文高亮（需求-选区相同文本高亮） ====================
+
+SelectionOccurrenceResult selectionOccurrences(const std::string& content, int selStart,
+                                               int selEnd, int maxSelectionBytes) {
+    SelectionOccurrenceResult result;
+    // 范围/长度防护（A3）：非法范围或选区过长 → 不高亮（skipped）
+    if (selStart < 0 || selEnd > static_cast<int>(content.size()) || selStart >= selEnd) {
+        result.skipped = true;
+        return result;
+    }
+    if (selEnd - selStart > maxSelectionBytes) {
+        result.skipped = true;
+        return result;
+    }
+    const std::string selected = content.substr(static_cast<std::size_t>(selStart),
+                                                static_cast<std::size_t>(selEnd - selStart));
+    // 纯空白选区（空格/制表/CR/LF/FF/VT）不高亮：视觉无意义且拖拽划选高频
+    bool allWhitespace = true;
+    for (const char c : selected) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\f' && c != '\v') {
+            allWhitespace = false;
+            break;
+        }
+    }
+    if (allWhitespace) {
+        result.skipped = true;
+        return result;
+    }
+    // 整词判定（决策 U1）：全部字节为 ASCII 词字符且前后都不是词字符（或位于
+    // 文本首尾）→ wholeWord；否则子串。词字符仅 ASCII，UTF-8 续字节 ≥0x80
+    // 不会误判，汉字选区必然走子串。
+    bool wholeWord = true;
+    for (const char c : selected) {
+        if (!isAsciiWordChar(c)) {
+            wholeWord = false;
+            break;
+        }
+    }
+    if (wholeWord) {
+        const bool prevIsWord = selStart > 0 &&
+            isAsciiWordChar(content[static_cast<std::size_t>(selStart) - 1]);
+        const bool nextIsWord = selEnd < static_cast<int>(content.size()) &&
+            isAsciiWordChar(content[static_cast<std::size_t>(selEnd)]);
+        if (prevIsWord || nextIsWord)
+            wholeWord = false;
+    }
+    // ===== 字节级不区分大小写扫描（决策 A2 修订：不复用 searchFindAll；A5/A6）=====
+    // 为什么不用 searchFindAll：pcre2_match 每次调用都对整个 subject 做 UTF 合法性
+    // 预校验（未传 PCRE2_NO_UTF_CHECK 时 O(n)/次）+ 解释器逐调用开销，实测 1 MB
+    // 文档每次匹配调用 ~0.2-0.7ms，10000 匹配累计秒级——同文高亮在 UI 线程
+    //（SCN_UPDATEUI selChanged 链）逐次刷新，须满足「1 MB 文档选区变化到高亮
+    // 完成 ≤ 8ms」（需求验收 5），故为字面口径改用字节级扫描。
+    // 口径（决策 A5，文档写明）：仅 ASCII 大小写折叠（A-Z → a-z）；非 ASCII
+    // 大小写对（Ä/ä、西里尔、希腊等）按字节精确匹配——与 searchFindAll 的
+    // PCRE2_CASELESS（UTF 模式下非 ASCII 大小写对同样折叠）**不是**同一口径。
+    // 多字节序列原样字节比较；UTF-8 自同步性保证 ASCII/lead 首字节命中处必为
+    // 字符起点，非重叠推进同理落在字符边界，匹配窗口不会撕裂字符。
+    //
+    // 算法（A6：语义与「逐位置整窗比较」完全等价，强自相似内容不再退化）：
+    //  1) 全文一次 O(n) 折叠副本，同时统计模式首/尾字节的出现次数；
+    //  2) 以较稀疏的一端为定位键，string_view::find(char)（向量化单字节搜索）
+    //     逐个取候选窗口——候选窗口起点必然升序（与非重叠推进方向一致）；
+    //  3) 候选复核：整词模式先查两侧邻字节（1 字节廉价拒绝；同 compilePattern
+    //     的 \b 单侧附加规则：首尾均为词字符时两侧都查），再 memcmp 整窗；
+    //  4) 命中 → 记录并从窗口末尾继续（非重叠推进）；拒绝 → 窗口起点 +1 继续；
+    //     第 kMaxMatches+1 个命中即证溢出、丢弃并停止（同 searchFindAll 口径）。
+    // 单字符游程病态（如 'a'×(n-1)+'\n' 选末尾 200 字节）：旧逐位置整窗比较
+    // 每个位置都比到末字节才失败（O(n×m)，1 MB 实测 206~487ms、4 MB 0.83~2s）；
+    // 本算法定位键取稀疏的 '\n'，全文仅一个候选。
+    const std::size_t patLen = selected.size();
+    const std::size_t n = content.size();  // n >= patLen（选区是 content 的子串）
+    std::unique_ptr<char[]> folded(new char[n]);  // 不清零分配：下面逐字节覆写
+    const char patFirst = foldAsciiLower(selected.front());
+    const char patLast = foldAsciiLower(selected.back());
+    std::size_t countFirst = 0, countLast = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const char c = foldAsciiLower(content[i]);
+        folded[i] = c;
+        countFirst += (c == patFirst);
+        countLast += (c == patLast);
+    }
+    // 折叠后的模式（memcmp 用；patLen ≤ maxSelectionBytes，小副本）
+    std::string foldedSel(patLen, '\0');
+    for (std::size_t k = 0; k < patLen; ++k) foldedSel[k] = foldAsciiLower(selected[k]);
+    const std::string_view fv(folded.get(), n);
+    // 定位键 = 模式首/尾字节中在全文出现较少的一个（相等取首字节）。以末字节
+    // 为键时候选位置 p 对应窗口起点 p-(patLen-1)
+    const bool byLast = countLast < countFirst;
+    const char key = byLast ? patLast : patFirst;
+    // 全文扫描（高亮含选区之前的出现：需求「高亮全文所有相同文本」，TC-S01
+    // 「Count 选区 → [0,5) 在选区前」锚点）。pos = 下一个允许的窗口起点
+    std::size_t pos = 0;
+    for (;;) {
+        const std::size_t from = byLast ? pos + patLen - 1 : pos;
+        const std::size_t hit = fv.find(key, from);  // from 越界 → npos
+        if (hit == std::string_view::npos) break;
+        if (!byLast && hit + patLen > n) break;  // 首字节命中但窗口越界：后续命中只会更靠后
+        const std::size_t start = byLast ? hit - (patLen - 1) : hit;  // byLast 时 start ≥ pos、窗口必在界内
+        bool match = true;
+        if (wholeWord) {
+            if (start > 0 && isAsciiWordChar(folded[start - 1])) match = false;
+            if (match && start + patLen < n && isAsciiWordChar(folded[start + patLen]))
+                match = false;
+        }
+        if (match && std::memcmp(folded.get() + start, foldedSel.data(), patLen) != 0)
+            match = false;
+        if (!match) {
+            pos = start + 1;  // 拒绝：窗口起点前进 1（下一个候选 ≥ 新 pos）
+            continue;
+        }
+        if (result.matches.size() >= static_cast<std::size_t>(kMaxMatches)) {
+            result.overflowed = true;  // 第 kMaxMatches+1 个：证溢出即停（同口径）
+            break;
+        }
+        result.matches.push_back(
+            SearchMatch{static_cast<int>(start), static_cast<int>(patLen)});
+        pos = start + patLen;  // 非重叠推进
+    }
+    return result;
 }
 
 }  // namespace core

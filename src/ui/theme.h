@@ -128,7 +128,10 @@ bool QueryImmersiveDark(HWND hwnd);
 /// 滚动条/EDIT 光标等系统绘制元素随动），light → 恢复默认主题类。
 /// uxtheme 动态解析（与 WindowDpi 同模式：exe/测试目标不新增链接依赖）。
 /// 应用后由调用方触发 WM_NCPAINT（SetWindowPos FRAMECHANGED / WM_THEMECHANGED）。
-void ApplyDarkExplorerThemeClass(HWND hwnd, bool dark);
+/// 返回 SetWindowTheme 是否成功（hwnd 为空 / uxtheme 不可用 / 类不存在等旧系统
+/// 返回 false，视觉保持默认无副作用；自测断言用——非模态对话框打开期间切主题
+/// 的 EDIT 视觉类切换核验）。
+bool ApplyDarkExplorerThemeClass(HWND hwnd, bool dark);
 
 // 窗口当前 DPI：GetDpiForWindow 动态解析（exe 不静态导入该符号，
 // 更早的系统也能启动；hwnd 为空或 API 不可用时按主屏 DC 兜底）。

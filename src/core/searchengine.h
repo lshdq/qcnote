@@ -12,8 +12,10 @@
 // - 替换串 $n/\n 语法自实现解析器（DEC-006）
 // - 全字匹配仅在查找串首/尾为 ASCII 词字符的一侧附加 \b（\b 为 ASCII 词
 //   字符口径，与 PCRE2 默认一致；正则模式忽略 wholeWord）
-// - 不区分大小写 = PCRE2_CASELESS（ASCII 简单折叠，不启用 PCRE2_UCP），
-//   与旧版 QRegularExpression 默认语义一致（中文无大小写不受影响）
+// - 不区分大小写 = PCRE2_CASELESS：ASCII 简单折叠；且 PCRE2_UTF 模式下非
+//   ASCII 大小写对（Ä/ä、西里尔、希腊等）同样折叠（实测确认；不启用 PCRE2_UCP
+//   只影响 \d/\w/\b 的词字符口径，不收窄大小写折叠范围），与旧版
+//   QRegularExpression 默认语义一致（中文无大小写不受影响）
 #pragma once
 
 #include <string>
@@ -23,7 +25,8 @@ namespace core {
 
 /// 查找选项（默认值对应 DEC-003：三个开关默认全部关闭）。
 struct SearchOptions {
-    bool matchCase = false;  // 区分大小写（关 = 忽略大小写，ASCII 简单折叠）
+    bool matchCase = false;  // 区分大小写（关 = 忽略大小写：ASCII 简单折叠 + UTF
+                               // 模式下非 ASCII 大小写对，见文件头注释）
     bool wholeWord = false;  // 全字匹配（仅 regex == false 时生效）
     bool regex = false;      // 正则模式（PCRE 语义；关 = 查找串按字面文本解释）
 };
@@ -104,5 +107,29 @@ struct ReplaceResult {
 /// 互不重叠，升序缝合与旧版「编辑按 start 降序从后往前应用」契约产物一致。
 ReplaceResult searchReplaceAll(const std::string& content, const std::string& pattern,
                                const std::string& replacement, const SearchOptions& options);
+
+/// 选区同文高亮的匹配结果（需求-选区相同文本高亮；决策 U1/A2/A3）。
+struct SelectionOccurrenceResult {
+    std::vector<SearchMatch> matches;  // 升序、非重叠；含当前选区本身
+    bool overflowed = false;           // 真实匹配数 > kMaxMatches（截断为 kMaxMatches 个）
+    bool skipped = false;              // 不应高亮：非法范围/空选区/纯空白/选区过长
+};
+
+/// 全文中与选区内容相同的全部出现（选区同文高亮的匹配口径，决策 U1）：
+/// - 大小写不敏感 = 仅 ASCII 字母折叠（决策 A5/A6：字节级 ASCII 折叠扫描，
+///   不复用 searchFindAll；非 ASCII 大小写对按字节精确匹配——与查找对话框
+///   的 PCRE2_CASELESS 口径不同，文档写明）；
+/// - 整词判定：选区全部字节为 ASCII 词字符 [A-Za-z0-9_]，且前一字节（若有）
+///   与后一字节（若有）都不是词字符 → wholeWord=true（词字符口径与
+///   searchFindAll 全字模式的 \b 同为 ASCII）；否则（部分单词、含符号/空格/
+///   换行、含汉字等非 ASCII）→ 子串匹配。词字符仅 ASCII、UTF-8 续字节 ≥0x80，
+///   字节级判断安全，汉字选区天然走子串（用户确认「除汉字外」）；
+/// - 跳过（skipped=true 且无匹配）：范围非法（selStart<0 / selEnd>size /
+///   selStart>=selEnd）、选区字节数 > maxSelectionBytes（A3：200 字节防护）、
+///   选区全为 ASCII 空白（空格/制表/CR/LF/FF/VT）。
+/// 结果含选区本身（若不跳过，选区区间必然是匹配之一）。Scintilla 位置即
+/// UTF-8 字节偏移（DEC-010），偏移口径与文档内容直接一致。
+SelectionOccurrenceResult selectionOccurrences(const std::string& content, int selStart,
+                                               int selEnd, int maxSelectionBytes = 200);
 
 }  // namespace core

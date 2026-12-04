@@ -31,7 +31,8 @@ $ProgressPreference = 'SilentlyContinue'
 #   关闭按钮中心（屏幕）= (窗口右缘 - Scale(44)/2, 窗口顶 + Scale(40)/2)；
 #   客户区 = 整窗（WM_NCCALCSIZE 返回 0），客户区坐标按 GetClientRect 直接取。
 #
-# 防扰约定：全程 --headless（主窗口离屏 -32000、TOOLWINDOW 无任务栏项、
+# 防扰约定：全程 --headless（主窗口持久化形态为几何恢复后重停泊
+#   (320,20000)、从不 ShowWindow、TOOLWINDOW 无任务栏项、
 #   SW_SHOWNOACTIVATE 零前台抢占）；--userdir 隔离单实例域与用户数据。
 # =====================================================================
 

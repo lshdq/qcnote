@@ -1,6 +1,7 @@
 // 查找替换对话框实现。窗口骨架（WS_POPUP + CS_SAVEBITS/CS_DROPSHADOW +
-// Win11 圆角 + 模态循环 + 把手拖动 + 边界约束）与 ui/dialog.cpp 同模式；
-// 输入框为原生 EDIT 子控件（换肤见文件头注释）。
+// Win11 圆角 + 把手拖动 + 边界约束）与 ui/dialog.cpp 同模式；输入框为原生
+// EDIT 子控件（换肤见文件头注释）。非模态：open() 立即返回、不禁用宿主，
+// 生命周期约定见头文件注释。
 #include "ui/searchdialog.h"
 
 #include <windowsx.h>
@@ -70,21 +71,50 @@ std::wstring BuildSearchStatusText(const SearchDialogState& state, int lastRepla
 }
 
 SearchDialog::~SearchDialog() {
-    if (editBkBrush_) DeleteObject(editBkBrush_);
-    if (titleFont_) DeleteObject(titleFont_);
-    if (bodyFont_) DeleteObject(bodyFont_);
+    // 析构防御：仍 active（宿主尚未销毁即析构）→ 先移除子类化，再静默销毁
+    //（WM_DESTROY 释放资源；不回调——对象正在消亡）
+    if (active_ && hwnd_ && IsWindow(hwnd_)) {
+        if (findEdit_ && IsWindow(findEdit_)) {
+            RemoveWindowSubclass(findEdit_, SearchEditSubclassProc, kEditSubclassId);
+        }
+        if (replaceEdit_ && IsWindow(replaceEdit_)) {
+            RemoveWindowSubclass(replaceEdit_, SearchEditSubclassProc, kEditSubclassId);
+        }
+        DestroyWindow(hwnd_);
+    }
+    releaseResources();
+}
+
+// 资源唯一释放点：WM_DESTROY（窗口已不存在，EDIT 子窗口先于父窗口销毁——
+// 此时不可再 RemoveWindowSubclass，comctl32 已随 WM_NCDESTROY 清理）与 close()
+// 幂等兜底共用。句柄全部置空，之后任何成员访问都是「未打开态」语义
+void SearchDialog::releaseResources() {
+    hwnd_ = nullptr;
+    findEdit_ = replaceEdit_ = nullptr;
+    if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
+    if (bodyFont_) { DeleteObject(bodyFont_); bodyFont_ = nullptr; }
+    if (editBkBrush_) { DeleteObject(editBkBrush_); editBkBrush_ = nullptr; }
+    active_ = false;
+    owner_ = nullptr;
 }
 
 // ---------------------------------------------------------------------------
-// 打开 / 模态循环
+// 打开 / 关闭（非模态）
 // ---------------------------------------------------------------------------
 
 void SearchDialog::open(HWND owner, bool focusReplace) {
-    if (active_ || !owner || !IsWindow(owner) || !client_ || !RegisterSearchDialogClass()) {
+    if (!owner || !IsWindow(owner) || !client_ || !RegisterSearchDialogClass()) {
+        return;
+    }
+    if (active_) {
+        // 重复 open：不重建、不覆盖用户输入；置前并聚焦输入框
+        if (hwnd_ && IsWindow(hwnd_)) {
+            SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            setFocusItem(focusReplace ? 1 : 0, false);
+        }
         return;
     }
     active_ = true;
-    done_ = false;
     dpi_ = WindowDpi(owner);
     lastReplacedCount_ = -1;
     hasJumped_ = false;  // 重开 = 全新会话（旧版 onAboutToShow 复位）
@@ -111,19 +141,14 @@ void SearchDialog::open(HWND owner, bool focusReplace) {
     pos.y = ownerRect.top + Scale(searchdialog_metrics::TopAlignY, dpi_);
     const RECT initial = clampDialogRect({pos.x, pos.y, pos.x + width_, pos.y + height_});
 
-    EnableWindow(owner, FALSE);  // 模态：宿主禁用（编辑器/Tab/菜单不可达）
+    // 非模态：不禁用宿主（打开期间可继续编辑/切换标签/使用菜单与快捷键）
     owner_ = owner;
     hwnd_ = CreateWindowExW(0, kSearchDialogClassName, L"qcnote", WS_POPUP,
                             initial.left, initial.top, width_, height_, owner_, nullptr,
                             GetModuleHandleW(nullptr), nullptr);
     if (!hwnd_) {
-        // 创建失败：回滚宿主使能并释放已建字体/画刷（与 close 清理路径一致）
-        EnableWindow(owner, TRUE);
-        if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
-        if (bodyFont_) { DeleteObject(bodyFont_); bodyFont_ = nullptr; }
-        if (editBkBrush_) { DeleteObject(editBkBrush_); editBkBrush_ = nullptr; }
-        owner_ = nullptr;
-        active_ = false;
+        // 创建失败：释放已建字体/画刷，回到未打开态
+        releaseResources();
         return;
     }
     SetWindowLongPtrW(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
@@ -165,41 +190,52 @@ void SearchDialog::open(HWND owner, bool focusReplace) {
     } else {
         SendMessageW(findEdit_, EM_SETSEL, 0, -1);  // Ctrl+F：全选便于直接重输
     }
+    // 自动化注入：创建/显示/焦点就位后同步触发随即返回。onOpened 内同步
+    // close() 必须安全——其后不再访问 hwnd_ 及任何窗口句柄
     if (onOpened) onOpened();
-
-    MSG msg{};
-    while (!done_) {
-        const BOOL got = GetMessageW(&msg, nullptr, 0, 0);
-        if (got <= 0) {
-            if (got == 0) PostQuitMessage(static_cast<int>(msg.wParam));  // WM_QUIT 透传
-            break;
-        }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    if (findEdit_) RemoveWindowSubclass(findEdit_, SearchEditSubclassProc, kEditSubclassId);
-    if (replaceEdit_) {
-        RemoveWindowSubclass(replaceEdit_, SearchEditSubclassProc, kEditSubclassId);
-    }
-
-    if (hwnd_ && IsWindow(hwnd_)) {
-        DestroyWindow(hwnd_);
-    }
-    hwnd_ = nullptr;
-    findEdit_ = replaceEdit_ = nullptr;
-    if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
-    if (bodyFont_) { DeleteObject(bodyFont_); bodyFont_ = nullptr; }
-    if (editBkBrush_) { DeleteObject(editBkBrush_); editBkBrush_ = nullptr; }
-    EnableWindow(owner_, TRUE);
-    SetActiveWindow(owner_);
-    owner_ = nullptr;
-    active_ = false;
 }
 
 void SearchDialog::close() {
+    if (!active_) return;
+    // 用户动作关闭：结束拖动/捕获 → 移除 EDIT 子类化（EDIT 仍有效）→
+    // DestroyWindow（WM_DESTROY 释放资源）→ 幂等兜底 → 状态复位 → 激活归还
+    // → 最后回调（对象完全回到未打开态后）
+    const HWND owner = owner_;
+    SearchDialogClient* client = client_;
     if (dragging_) endDrag();
-    done_ = true;
-    if (client_) client_->OnClosed();  // DEC-009：清高亮 + 焦点回编辑器
+    if (findEdit_ && IsWindow(findEdit_)) {
+        RemoveWindowSubclass(findEdit_, SearchEditSubclassProc, kEditSubclassId);
+    }
+    if (replaceEdit_ && IsWindow(replaceEdit_)) {
+        RemoveWindowSubclass(replaceEdit_, SearchEditSubclassProc, kEditSubclassId);
+    }
+    if (hwnd_ && IsWindow(hwnd_)) {
+        DestroyWindow(hwnd_);
+    }
+    releaseResources();  // 幂等兜底：active_=false、owner_=nullptr、句柄置空
+    if (owner && IsWindow(owner)) SetActiveWindow(owner);
+    if (client) client->OnClosed();  // DEC-009：清高亮 + 焦点回编辑器
+}
+
+void SearchDialog::syncPatternInput(const std::wstring& pattern) {
+    if (!active_ || !findEdit_ || !IsWindow(findEdit_)) return;
+    // EN_CHANGE → onFindEdited → client_->SetPattern（同值早退）：输入框与
+    // 客户端 pattern 保持一致，不触发重算
+    SetWindowTextW(findEdit_, pattern.c_str());
+}
+
+void SearchDialog::onThemeChanged() {
+    if (!active_ || !hwnd_ || !IsWindow(hwnd_)) return;
+    SetImmersiveDark(hwnd_, IsDarkTheme());
+    // EDIT 背景画刷按新色板重建（WM_CTLCOLOREDIT 每次绘制取当前画刷，EDIT 不
+    // 持有旧画刷——主题切换不在绘制栈内发生，重建安全）
+    if (editBkBrush_) DeleteObject(editBkBrush_);
+    editBkBrush_ = CreateSolidBrush(ToColorRef(CurrentPalette().contentBackground));
+    for (HWND edit : {findEdit_, replaceEdit_}) {
+        if (edit && IsWindow(edit)) ApplyDarkExplorerThemeClass(edit, IsDarkTheme());
+    }
+    RedrawWindow(hwnd_, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 void SearchDialog::endDrag() {
@@ -384,6 +420,15 @@ void SearchDialog::activateButton(int idx) {
     }
 }
 
+// 首跳口径（DEC-013 下一个/上一个共用）：全新会话（pattern/选项/文档重绑后
+// 尚未跳转）先定位当前匹配（不推进）——除非原生选区已在当前匹配上；其余推进。
+// 无「当前匹配」（currentIndex < 0）时无匹配可定位（SelectCurrent 为 no-op），
+// 直接推进：非模态打开期间在编辑器里打出首批匹配后，控制器索引仍为 -1
+//（clampIndex 不把 -1 恢复为 0），此时 Enter/F3 应跳到首个匹配而非无动作
+bool SearchDialog::firstJumpSelectsCurrent(const SearchDialogState& st) {
+    return !hasJumped_ && st.currentIndex >= 0 && !client_->SelectionIsCurrentMatch();
+}
+
 void SearchDialog::doFindNext() {
     if (!client_) return;
     lastReplacedCount_ = -1;
@@ -393,8 +438,7 @@ void SearchDialog::doFindNext() {
         hasJumped_ = false;
     }
     if (st.matchCount == 0) return;
-    // 全新会话首跳：先定位当前匹配（不推进）——除非原生选区已在当前匹配上
-    if (!hasJumped_ && !client_->SelectionIsCurrentMatch()) {
+    if (firstJumpSelectsCurrent(st)) {
         client_->SelectCurrent();
     } else {
         client_->FindNext();
@@ -412,7 +456,7 @@ void SearchDialog::doFindPrev() {
         hasJumped_ = false;
     }
     if (st.matchCount == 0) return;
-    if (!hasJumped_ && !client_->SelectionIsCurrentMatch()) {
+    if (firstJumpSelectsCurrent(st)) {
         client_->SelectCurrent();
     } else {
         client_->FindPrev();
@@ -459,6 +503,10 @@ LRESULT CALLBACK SearchEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                                         UINT_PTR /*id*/, DWORD_PTR ref) {
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         auto* self = reinterpret_cast<SearchDialog*>(ref);
+        if (msg == WM_SYSKEYDOWN && wp == VK_F4) {
+            if (self) self->close();  // Alt+F4：Esc 语义关闭（决策 A10；显式处理，不依赖
+            return 1;                 // EDIT 控件默认过程对该键的处理）
+        }
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (!ctrl) {
@@ -604,6 +652,13 @@ LRESULT SearchDialog::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
         const UINT vk = static_cast<UINT>(wp);
+        if (msg == WM_SYSKEYDOWN && vk == VK_F4) {
+            // Alt+F4（仅当对话框窗口自身持有焦点时经此分支）：交 DefWindowProc →
+            // SC_CLOSE 异步投递 WM_CLOSE → Esc 语义关闭（决策 A10）。焦点在 EDIT
+            // 内时不经过此分支——EDIT 子类化过程对该键显式 close()（EDIT 控件
+            // 默认过程不透传 WM_SYSKEYDOWN，见 SearchEditSubclassProc）
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         if (vk == VK_ESCAPE) {
             close();
@@ -629,7 +684,9 @@ LRESULT SearchDialog::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 0 && dragging_) endDrag();
         return 0;
     case WM_DESTROY:
-        done_ = true;  // 窗口销毁：无条件结束模态循环（防御）
+        // 自身 close 发起或宿主退出（系统先销毁 owned 窗口；EDIT 子窗口已随
+        // 之销毁，不可再 RemoveWindowSubclass）：静默释放资源，不回调、不 SetFocus
+        releaseResources();
         return 0;
     default:
         if (msg >= WM_APP && msg <= WM_APP + 9) return 0;  // 测试通道兼容

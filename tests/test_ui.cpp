@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
+#include <functional>
 #include <windows.h>
 #include <commctrl.h>  // TTM_GETTEXT/TOOLINFO（tooltip 链路）
 
@@ -860,23 +861,26 @@ bool PumpUntilHidden(HWND tip) {
 //（不抢焦点）+ TOPMOST（不被遮挡——遮挡同样导致写入被裁剪）→ 满足
 // 「零可见元素、零输入干扰、零前台抢占」防扰铁律。
 //
-// 断言体系（标记色存活法，比朴素双快照更强）：
-//   1) update(B)（列号 1→12：LineCol 段变宽、Total 段右移）后：
-//      - 左组区标记色被新内容覆写（直绘落地的证明）且与 A 态快照存在
-//        像素差异（新内容确实不同）；
-//      - 右组区（编码/换行/路径）标记色逐像素存活 → 直绘写且只写差分
-//        矩形（整条重绘回归即红：右组标记色会被同内容重写抹掉）；
+// 断言体系（标记色存活法，比朴素双快照更强；布局为需求-状态栏路径居左
+// 布局：路径居左、行/列等全部居右——变化区在右组，不变区在左侧路径区）：
+//   1) update(B)（列号 1→12：右组最左段 LineCol 变宽，右锚布置下右组其余
+//      段位置不动）后：
+//      - 右组变化区（行/列段差分矩形所在）标记色被新内容覆写（直绘落地
+//        的证明）且与 A 态快照存在像素差异（新内容确实不同）；
+//      - 左侧路径区（路径段 + 组间空档 + 左边距）标记色逐像素存活 → 直绘
+//        写且只写差分矩形（整条重绘回归即红：路径区标记色会被同内容重写
+//        抹掉）；
 //      - 状态栏最底行（窗口底缘 1px 边界线位置）标记色全宽存活 →
 //        R3-A 底缘钳制（bar.bottom-1）的直证（去钳制回归即红）；
 //      - GetUpdateRect==0：无失效排队（直绘特征）。
-//   2) 等值二次 update(B) 后整条快照逐字节一致（标记色与左组内容均原样
+//   2) 等值二次 update(B) 后整条快照逐字节一致（标记色与右组内容均原样
 //      → 等值跳过零绘制）。
 //
 // 可失败性论证（回退为失效路径即红）：失效路径下无直绘，本宿主为纯
-// DefWindowProc 窗口、测试无消息循环，WM_PAINT 永不派发 → 左组区标记色
-// 存活不被覆写 → 断言「左组标记色被覆写」红；同时失效区非空 →
+// DefWindowProc 窗口、测试无消息循环，WM_PAINT 永不派发 → 右组变化区标记
+// 色存活不被覆写 → 断言「右组变化区标记色被覆写」红；同时失效区非空 →
 // GetUpdateRect 断言红。整条失效（invalidateBar）与整条直绘重刷同理
-// 分别经 ③ / 右组存活断言变红。
+// 分别经 ③ / 左侧路径区存活断言变红。
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -1042,7 +1046,7 @@ TEST_CASE("StatusBar::update 行为级：差分直绘像素断言与等值零绘
         REQUIRE(nonMarker == 0);
     }
 
-    // —— 1) update(B)：列号 1→12 → LineCol 变宽、Total 右移 ——
+    // —— 1) update(B)：列号 1→12 → 右组最左段 LineCol 变宽（右锚组其余段不动）——
     StatusData b = a;
     b.cursorColumn = 12;
     sb.update(b);
@@ -1051,19 +1055,21 @@ TEST_CASE("StatusBar::update 行为级：差分直绘像素断言与等值零绘
     CHECK(GetUpdateRect(host.hwnd, nullptr, FALSE) == 0);
     const Snap s2 = snap();
 
-    // 右组左界 = 路径段左缘（右组自右向左布置：编码→换行→路径，路径是
-    // 组内最左段；经组件公开测试钩子取得，不依赖布局常量推算）
-    const int rightGroupLeft = static_cast<int>(sb.pathRect(client).left) -
-                               static_cast<int>(bar.left);
-    // ① 直绘落地：左组区（LineCol/Total 差分矩形所在，最底行除外）标记色
+    // 组间分界 = 路径段右缘（路径为左组唯一成员，其左侧全部属于「不变区」；
+    // 经组件公开测试钩子取得，不依赖布局常量推算）
+    const int leftRegionRight = static_cast<int>(sb.pathRect(client).right) -
+                                static_cast<int>(bar.left);
+    // ① 直绘落地：右组变化区（LineCol 差分矩形所在，最底行除外）标记色
     //    被新内容覆写（回退失效路径 → 无人覆写 → 红）
-    CHECK(diffCount(sMark, s2, 0, 0, rightGroupLeft, barH - 1) > 0);
-    // ② 新内容确实不同：左组区与 A 态快照存在像素差异（新列号多一位数字
-    //    且 Total 段整体右移，旧文字像素 ↔ 底色必然互变）
-    CHECK(diffCount(s1, s2, 0, 0, rightGroupLeft, barH - 1) > 0);
-    // ③ 写且只写差分矩形：右组区（编码/换行/路径 + 组间空档 + 右边距）
-    //    标记色逐像素存活（整条直绘重刷回归 → 同内容重写抹掉标记 → 红）
-    CHECK(diffCount(sMark, s2, rightGroupLeft, 0, barW, barH) == 0);
+    CHECK(diffCount(sMark, s2, leftRegionRight, 0, barW, barH - 1) > 0);
+    // ② 新内容确实不同：右组变化区与 A 态快照存在像素差异（新列号多一位
+    //    数字、行/列段左缘左移，旧文字像素 ↔ 底色必然互变）
+    CHECK(diffCount(s1, s2, leftRegionRight, 0, barW, barH - 1) > 0);
+    // ③ 写且只写差分矩形：左侧路径区（路径段 + 组间空档 + 左边距）标记色
+    //    逐像素存活（整条直绘重刷回归 → 同内容重写抹掉标记 → 红；行/列段
+    //    变宽只向左扩、与路径段之间仍有 ≥ GroupGap 空白，差分矩形不落入
+    //    本区——TC-B07 行为级反转：仅右侧文字变化时左侧路径区零像素差）
+    CHECK(diffCount(sMark, s2, 0, 0, leftRegionRight, barH) == 0);
     // ④ 底缘钳制直证：最底行（窗口底缘 1px 边界线所在）全宽标记色存活
     //    （去钳制回归 → 差分矩形含最底行 → 被重写 → 红）
     CHECK(diffCount(sMark, s2, 0, barH - 1, barW, barH) == 0);
@@ -1080,11 +1086,16 @@ TEST_CASE("StatusBar::update 行为级：差分直绘像素断言与等值零绘
 }
 
 // ---------------------------------------------------------------------------
-// 路径段布局（TC-01/02/03 与 TC-19 段序回归，需求-路径显示与提示定位优化）：
-// pathMax = min(Scale(PathMaxWidth), availW − 其余各段自然宽与间距)（决策 A1：
-// 路径吃剩余空间、不挤压任何其他段）；段宽贴合省略后的显示文本（轮次 2 返修：
-// 不补白到上限，弹性空档吸收差值）；宿主用 PixelHost（WS_POPUP，客户区 ==
-// 窗口尺寸），SetWindowPos 调整客户区宽。
+// 路径段布局（TC-B01~B05，需求-状态栏路径居左布局）：路径为左组唯一成员，
+// 吃右组之外的剩余宽度且无上限（PathMaxWidth 已删除）；可用宽 = 右组最左段
+//（行列）左缘 − GroupGap − 左边距起点，超宽经 StatusElidePathHead 头部省略，
+// 段宽贴合省略后的显示文本（决策 A3）；右组各段永远按自然宽完整显示，不被
+// 路径挤压（TC-B04）；无文档左侧空（TC-B05）。宿主用 PixelHost（WS_POPUP，
+// 客户区 == 窗口尺寸），SetWindowPos 调整客户区宽；右组自然宽与路径可用宽
+// 经字体测量、按与布局同源的文本纯函数独立复算（不读取被测实现内部）。
+// 注：TC-B06 的 100%/200% DPI 维度依赖宿主窗口所在显示器的每监视器 DPI
+//（Scale 按 WindowDpi 动态换算），单测环境无法注入双档，属受限项（e2e/
+// 人工补充）。
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -1108,7 +1119,8 @@ int MeasureWithStatusFont(HWND hwnd, const std::wstring& text) {
 
 }  // namespace
 
-TEST_CASE("状态栏路径段布局：加宽上限与不挤压其他段（TC-01/02/03）", "[ui][statusbar]") {
+TEST_CASE("状态栏路径段布局：路径居左吃剩余宽度与右组不挤压（TC-B01~B05）",
+          "[ui][statusbar]") {
     PixelHost host;
     StatusBar sb;
     sb.attach(host.hwnd);
@@ -1130,20 +1142,47 @@ TEST_CASE("状态栏路径段布局：加宽上限与不挤压其他段（TC-01/
     const auto measure = [&](const std::wstring& s) {
         return MeasureWithStatusFont(host.hwnd, s);
     };
-    const int cap320 = static_cast<int>(Scale(320, dpi));  // 基线上限（旧）
-    const int cap480 = static_cast<int>(Scale(480, dpi));  // 新上限
+    const int margin = static_cast<int>(Scale(statusbar_metrics::MarginH, dpi));
+    const int spacing = static_cast<int>(Scale(statusbar_metrics::Spacing, dpi));
+    const int groupGap = static_cast<int>(Scale(statusbar_metrics::GroupGap, dpi));
+    const int cap480 = static_cast<int>(Scale(480, dpi));  // 旧上限（回归钉：已删除）
     StatusData base;
     base.hasDoc = true;
     base.cursorLine = 1;
     base.cursorColumn = 1;
+    base.selectedChars = 42;
     base.totalChars = 100;
     base.encoding = L"UTF-8";
     base.lineEnding = L"LF";
+    base.language = L"Python";
 
-    // —— TC-01a（加宽回归钉）：构造 P1 = D:\ + dirNN\ 逐个增加目录 + file.txt，
-    // 直到自然宽跨过旧上限 Scale(320)；断言跨过后仍 ≤ Scale(480)（单目录约
-    // 30px 不会一步跨过 160px 余量；极端字体度量下超出则改用更短目录名重试），
-    // 且路径段宽 == 自然宽——完整显示（基线 320 上限下会被截到 320，此即加宽）
+    // 右组自然宽独立复算（与布局同源：可见文本 = 各文本纯函数非空者；宽 =
+    // 自然宽之和 + spacing × (可见段数 − 1)）
+    const auto rightGroupWidth = [&](const StatusData& d) {
+        const std::wstring texts[] = {
+            StatusLineColText(d),    StatusSelectionText(d), StatusCursorCountText(d),
+            StatusTotalText(d),      StatusLanguageText(d),  StatusEncodingText(d),
+            StatusLineEndingText(d)};
+        int total = 0;
+        int count = 0;
+        for (const std::wstring& t : texts) {
+            if (t.empty()) continue;
+            total += measure(t);
+            ++count;
+        }
+        return total + spacing * std::max(0, count - 1);
+    };
+    // 路径可用宽独立复算（与布局同公式）：右组最左段左缘 − GroupGap − 左边距
+    // 起点
+    const auto pathAvailOf = [&](const RECT& client, const StatusData& d) {
+        return client.right - margin - rightGroupWidth(d) - groupGap -
+               (client.left + margin);
+    };
+
+    // —— TC-B03a（上限移除回归钉）：构造自然宽 > Scale(480) 的路径（P1 =
+    // D:\ + dirNN\ 逐个增加目录 + file.txt，单目录约 40px 不会一步跨过可用宽；
+    // 极端字体度量下超出则改用更短目录名重试）。1200 宽下完整显示：段宽 ==
+    // 自然宽、段左缘 == 左边距起点（旧 480 上限下会被省略，此即上限移除）
     const auto buildPath = [](const wchar_t* stem, int dirs) {
         std::wstring p = L"D:\\";
         for (int i = 0; i < dirs; ++i) {
@@ -1153,40 +1192,44 @@ TEST_CASE("状态栏路径段布局：加宽上限与不挤压其他段（TC-01/
         }
         return p + L"file.txt";
     };
+    RECT client = resizeHost(1200);
+    const int avail1200 = pathAvailOf(client, base);
+    REQUIRE(avail1200 > cap480);  // 1200 宽下剩余空间容纳得下超 480 的路径
     std::wstring p1;
     int p1W = 0;
-    for (const wchar_t* stem : {L"dir", L"d"}) {  // 超出 480 时用更短目录名重试
+    for (const wchar_t* stem : {L"dir", L"d"}) {  // 超出可用宽时用更短目录名重试
         for (int dirs = 1; dirs <= 64; ++dirs) {
             p1 = buildPath(stem, dirs);
             p1W = measure(p1);
-            if (p1W > cap320) break;
+            if (p1W > cap480) break;
         }
-        if (p1W <= cap480) break;
+        if (p1W < avail1200) break;
     }
-    REQUIRE(p1W > cap320);
-    REQUIRE(p1W <= cap480);
-    RECT client = resizeHost(1200);
+    REQUIRE(p1W > cap480);
+    REQUIRE(p1W < avail1200);
     StatusData d1 = base;
     d1.path = p1;
     sb.update(d1);
     {
         const RECT p = sb.pathRect(client);
+        CHECK(p.left == client.left + margin);
         CHECK(p.right - p.left == p1W);  // 完整显示（不省略、不补白）
     }
 
-    // —— TC-01b（省略 + 贴合）：长路径 P2（自然宽 > Scale(480)）→ 显示文本 =
-    // StatusElidePathHead(P2, Scale(480))，段宽 == measure(显示文本) ≤ Scale(480)
+    // —— TC-B03b（省略 + 贴合 + 组间空白）：超长路径 P2（自然宽 > 可用宽）→
+    // 显示文本 == StatusElidePathHead(P2, 可用宽)（头部省略形态），段宽 ==
+    // measure(显示文本) ≤ 可用宽；路径段与右组最左段（行列）之间 ≥ GroupGap
+    //（TC-B02），行列段宽 == 自然宽（TC-B04 不挤压）
     std::wstring p2 =
         L"C:\\very\\long\\directory\\structure\\that\\exceeds\\four\\"
         L"hundred\\pixels\\in\\width\\for\\sure\\because\\it\\is\\"
         L"quite\\a\\long\\path\\nested\\deeply\\module\\main.cpp";
-    while (measure(p2) <= cap480) {
+    while (measure(p2) <= avail1200) {
         p2 = L"C:\\a\\very\\much\\longer\\directory\\chain\\than\\before\\"
              + p2.substr(3);  // 仍不足则继续加长目录链
     }
-    REQUIRE(measure(p2) > cap480);
-    const std::wstring expected =
-        StatusElidePathHead(p2, static_cast<int>(cap480), measure);
+    REQUIRE(measure(p2) > avail1200);
+    const std::wstring expected = StatusElidePathHead(p2, avail1200, measure);
     REQUIRE_FALSE(expected.empty());
     REQUIRE(expected.compare(0, 3, L"...") == 0);  // 头部省略形态
     StatusData d2 = base;
@@ -1194,57 +1237,81 @@ TEST_CASE("状态栏路径段布局：加宽上限与不挤压其他段（TC-01/
     sb.update(d2);
     {
         const RECT p = sb.pathRect(client);
+        CHECK(p.left == client.left + margin);
         CHECK(p.right - p.left == measure(expected));  // 段宽贴合显示文本
-        CHECK(p.right - p.left <= cap480);
+        CHECK(p.right - p.left <= avail1200);
+        const RECT lc = sb.segmentRectForTest(StatusBar::SegId::LineCol, client);
+        REQUIRE(!IsRectEmpty(&lc));
+        CHECK(lc.left - p.right >= groupGap);  // TC-B02：组间空白 ≥ GroupGap
+        CHECK(lc.right - lc.left ==
+              measure(StatusLineColText(d2)));  // TC-B04：右组不挤压
     }
 
-    // —— TC-03：短路径（自然宽 < 480）→ 段宽 == 自然宽（不省略、不压缩）
-    StatusData sd = base;
-    sd.path = L"C:\\a.txt";
-    sb.update(sd);
-    {
-        const int natural = measure(sd.path);
-        REQUIRE(natural < cap480);
-        const RECT p = sb.pathRect(client);
-        CHECK(p.right - p.left == natural);
-    }
-
-    // —— TC-02：最小窗宽（metrics::MinWindowWidth = 800 逻辑像素）+ 选区 +
-    // 长路径 → 左组段不被挤压（各段宽 == 自然宽）；路径段 0 < 宽 < Scale(480)
+    // —— TC-B02/TC-B04：最小窗宽（metrics::MinWindowWidth = 800 逻辑像素）+
+    // 超长路径 → 路径省略到剩余宽（0 < 宽 ≤ 可用宽、组间 ≥ GroupGap），右组
+    // 各可见段宽 == 自然宽（一个不挤）
     client = resizeHost(metrics::MinWindowWidth);
-    StatusData nd = base;
-    nd.selectedChars = 42;
-    nd.path = p2;
-    sb.update(nd);
+    const int avail800 = pathAvailOf(client, base);
+    REQUIRE(avail800 > 0);
+    sb.update(d2);
     {
         const RECT lc = sb.segmentRectForTest(StatusBar::SegId::LineCol, client);
         const RECT sel = sb.segmentRectForTest(StatusBar::SegId::Selection, client);
         const RECT tot = sb.segmentRectForTest(StatusBar::SegId::Total, client);
-        CHECK(lc.right - lc.left ==
-              MeasureWithStatusFont(host.hwnd, StatusLineColText(nd)));
-        CHECK(sel.right - sel.left ==
-              MeasureWithStatusFont(host.hwnd, StatusSelectionText(nd)));
-        CHECK(tot.right - tot.left ==
-              MeasureWithStatusFont(host.hwnd, StatusTotalText(nd)));
+        const RECT lang = sb.segmentRectForTest(StatusBar::SegId::Language, client);
+        const RECT enc = sb.segmentRectForTest(StatusBar::SegId::Encoding, client);
+        const RECT le = sb.segmentRectForTest(StatusBar::SegId::LineEnd, client);
+        CHECK(lc.right - lc.left == measure(StatusLineColText(base)));
+        CHECK(sel.right - sel.left == measure(StatusSelectionText(base)));
+        CHECK(tot.right - tot.left == measure(StatusTotalText(base)));
+        CHECK(lang.right - lang.left == measure(StatusLanguageText(base)));
+        CHECK(enc.right - enc.left == measure(StatusEncodingText(base)));
+        CHECK(le.right - le.left == measure(StatusLineEndingText(base)));
         const RECT p = sb.pathRect(client);
         const int pw = static_cast<int>(p.right - p.left);
         CHECK(pw > 0);
-        CHECK(pw < cap480);
+        CHECK(pw <= avail800);
+        CHECK(lc.left - p.right >= groupGap);
+    }
+
+    // —— TC-B05：无文档 → 左侧空（无路径段），右侧仅「行 —，列 —」
+    {
+        const StatusData nodoc;
+        sb.update(nodoc);
+        const RECT p = sb.pathRect(client);
+        const RECT sel = sb.segmentRectForTest(StatusBar::SegId::Selection, client);
+        const RECT cur = sb.segmentRectForTest(StatusBar::SegId::CursorCount, client);
+        const RECT tot = sb.segmentRectForTest(StatusBar::SegId::Total, client);
+        const RECT lang = sb.segmentRectForTest(StatusBar::SegId::Language, client);
+        const RECT enc = sb.segmentRectForTest(StatusBar::SegId::Encoding, client);
+        const RECT le = sb.segmentRectForTest(StatusBar::SegId::LineEnd, client);
+        CHECK(IsRectEmpty(&p));
+        const RECT lc = sb.segmentRectForTest(StatusBar::SegId::LineCol, client);
+        CHECK(lc.right - lc.left == measure(StatusLineColText(nodoc)));
+        CHECK(IsRectEmpty(&sel));
+        CHECK(IsRectEmpty(&cur));
+        CHECK(IsRectEmpty(&tot));
+        CHECK(IsRectEmpty(&lang));
+        CHECK(IsRectEmpty(&enc));
+        CHECK(IsRectEmpty(&le));
     }
 
     sb.detach();
 }
 
-// TC-19（右组段序回归，轮次 2 返修）：基线布局右组自右向左 语言（最右，VS Code
-// 同位）→ 编码 → 换行 → 路径（右组最左）——段间以 spacing 相接、语言段贴客户区
-// 右缘；宽窗口（1200 逻辑像素）与最小窗宽（metrics::MinWindowWidth）下同样成立。
-TEST_CASE("状态栏右组段序回归：语言→编码→换行→路径（TC-19）", "[ui][statusbar]") {
+// TC-B01/TC-19（右组段序回归，需求-状态栏路径居左布局）：右组自右向左
+// 语言（最右，VS Code 同位）→ 编码 → 换行 → 共 → 光标 → 已选 → 行列（组内
+// 最左）——段间以 spacing 相接、语言段贴客户区右缘；路径为左组唯一成员，
+// 左缘 == 左边距起点，与行列段之间 ≥ GroupGap（组间空白不贴块）。宽窗口
+//（1200 逻辑像素）与最小窗宽（metrics::MinWindowWidth）下同样成立。
+TEST_CASE("状态栏右组段序回归：行列→已选→光标→共→换行→编码→语言（语言贴右边距）（TC-B01/TC-19）",
+          "[ui][statusbar]") {
     PixelHost host;
     StatusBar sb;
     sb.attach(host.hwnd);
     RECT wa{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    // 宿主宽为逻辑像素（随 DPI 换算为物理宽，同 TC-01/02/03 用例）；高 400 为
+    // 宿主宽为逻辑像素（随 DPI 换算为物理宽，同 TC-B01~B05 用例）；高 400 为
     // 物理像素约定（宿主高不参与断言）。
     const auto resizeHost = [&](int widthLogical) {
         const int widthPx = Scale(widthLogical, WindowDpi(host.hwnd));
@@ -1259,24 +1326,34 @@ TEST_CASE("状态栏右组段序回归：语言→编码→换行→路径（TC-
     d.cursorLine = 1;
     d.cursorColumn = 1;
     d.selectedChars = 42;
+    d.cursorCount = 3;
     d.totalChars = 100;
     d.encoding = L"UTF-8";
     d.lineEnding = L"CRLF";
     d.language = L"Python";
     d.path = L"C:\\dir1\\dir2\\dir3\\dir4\\dir5\\some\\file.txt";
-    // spacing/margin 按宿主实际 DPI 换算（与布局同源，不写死 96）
+    // spacing/margin/groupGap 按宿主实际 DPI 换算（与布局同源，不写死 96）
     const UINT dpi = WindowDpi(host.hwnd);
     const int spacing = static_cast<int>(Scale(statusbar_metrics::Spacing, dpi));
     const int margin = static_cast<int>(Scale(statusbar_metrics::MarginH, dpi));
+    const int groupGap = static_cast<int>(Scale(statusbar_metrics::GroupGap, dpi));
 
     for (int width : {1200, metrics::MinWindowWidth}) {
         const RECT client = resizeHost(width);
         sb.update(d);
         INFO("host width=" << width);
+        const RECT lc = sb.segmentRectForTest(StatusBar::SegId::LineCol, client);
+        const RECT sel = sb.segmentRectForTest(StatusBar::SegId::Selection, client);
+        const RECT cur = sb.segmentRectForTest(StatusBar::SegId::CursorCount, client);
+        const RECT tot = sb.segmentRectForTest(StatusBar::SegId::Total, client);
         const RECT lang = sb.segmentRectForTest(StatusBar::SegId::Language, client);
         const RECT enc = sb.segmentRectForTest(StatusBar::SegId::Encoding, client);
         const RECT le = sb.segmentRectForTest(StatusBar::SegId::LineEnd, client);
         const RECT pa = sb.pathRect(client);
+        REQUIRE(!IsRectEmpty(&lc));
+        REQUIRE(!IsRectEmpty(&sel));
+        REQUIRE(!IsRectEmpty(&cur));
+        REQUIRE(!IsRectEmpty(&tot));
         REQUIRE(!IsRectEmpty(&lang));
         REQUIRE(!IsRectEmpty(&enc));
         REQUIRE(!IsRectEmpty(&le));
@@ -1284,7 +1361,211 @@ TEST_CASE("状态栏右组段序回归：语言→编码→换行→路径（TC-
         CHECK(lang.right == client.right - margin);         // 语言贴右缘（VS Code 同位）
         CHECK(enc.right + spacing == lang.left);            // 编码在语言左侧
         CHECK(le.right + spacing == enc.left);              // 换行在编码左侧
-        CHECK(pa.right + spacing == le.left);               // 路径在换行左侧（右组最左段）
+        CHECK(tot.right + spacing == le.left);              // 共在换行左侧
+        CHECK(cur.right + spacing == tot.left);             // 光标在共左侧
+        CHECK(sel.right + spacing == cur.left);             // 已选在光标左侧
+        CHECK(lc.right + spacing == sel.left);              // 行列在已选左侧（组内最左）
+        CHECK(pa.left == client.left + margin);             // 路径居左（左边距起点）
+        CHECK(lc.left - pa.right >= groupGap);              // 组间空白 ≥ GroupGap（不贴块）
+    }
+
+    sb.detach();
+}
+
+// ---------------------------------------------------------------------------
+// 独立测试轮补测（测试用例-状态栏路径居左布局 覆盖缺口）：
+//  1) TC-B04 补充：光标 ×N 段（cursorCount>1 才可见）此前仅在段序链中间接
+//     约束位置，自然宽无显式断言——补齐右组全部 7 段类型在最小窗宽下的
+//     「自然宽完整显示、不挤压」。
+//  2) TC-B08 补充（见下个用例）：路径段悬停 tooltip 显示完整路径（测试用例
+//     文档标注「原用例保留」，但 test_ui.cpp 从无该单测）。StatusBar 未暴露
+//     tooltip 测试钩子（toolbar 有 tooltipHwndForTest，statusbar 无），故经
+//     宿主 owned tooltips_class32 窗口枚举定位。
+//     防扰（累计总审 R1）：不移动物理光标、不做 TRACK 显示——StatusBar::onTimer
+//     以物理光标为锚点，自动化中不得在用户光标处弹出真实 tooltip；用例只断言
+//     悬停 arm（WM_TIMER 可数）与文本口径（TTM_GETTEXT 经独立 ManualTooltip
+//     离屏锚点写入读回）；全程 WS_EX_NOACTIVATE / SW_SHOWNOACTIVATE 不抢焦点。
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// 宿主唯一 owned tooltips_class32 窗口（ManualTooltip::create(host) 所建；
+// StatusBar 未暴露钩子时的 TC-B08 观测入口）。未找到返回 nullptr。
+BOOL CALLBACK FindOwnedTooltipProc(HWND hwnd, LPARAM lParam) {
+    wchar_t cls[64] = {};
+    if (!GetClassNameW(hwnd, cls, 64)) return TRUE;
+    if (wcscmp(cls, TOOLTIPS_CLASSW) != 0) return TRUE;
+    HWND* slot = reinterpret_cast<HWND*>(lParam);
+    if (GetWindow(hwnd, GW_OWNER) != *slot) return TRUE;
+    *slot = hwnd;  // 入参槽复用：宿主 → 命中的 tooltip 窗口
+    return FALSE;  // 找到即停
+}
+
+HWND FindOwnedTooltip(HWND host) {
+    HWND h = host;
+    EnumWindows(FindOwnedTooltipProc, reinterpret_cast<LPARAM>(&h));
+    return h == host ? nullptr : h;
+}
+
+// 泵消息并统计到达宿主的 WM_TIMER 数（PeekMessage 层可见即可，不依赖
+// DefWindowProc 派发）。waitMs 内见到即提前返回 1，否则等满窗口期返回 0。
+int PumpCountHostTimers(HWND host, ULONGLONG waitMs) {
+    const ULONGLONG deadline = GetTickCount64() + waitMs;
+    while (GetTickCount64() < deadline) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_TIMER && m.hwnd == host) {
+                return 1;  // 接通即确认，不等满窗口期
+            }
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        Sleep(5);
+    }
+    return 0;
+}
+
+}  // namespace
+
+TEST_CASE("状态栏右组自然宽完整显示：含光标 ×N 段（TC-B04 补充）", "[ui][statusbar]") {
+    PixelHost host;
+    StatusBar sb;
+    sb.attach(host.hwnd);
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    const UINT dpi = WindowDpi(host.hwnd);
+    const int widthPx = Scale(metrics::MinWindowWidth, dpi);
+    SetWindowPos(host.hwnd, nullptr, wa.left, wa.top, widthPx, 400,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    RECT client{};
+    GetClientRect(host.hwnd, &client);
+
+    const auto measure = [&](const std::wstring& s) {
+        return MeasureWithStatusFont(host.hwnd, s);
+    };
+    StatusData d;
+    d.hasDoc = true;
+    d.cursorLine = 1;
+    d.cursorColumn = 1;
+    d.selectedChars = 42;
+    d.cursorCount = 3;  // 光标段可见（TC-B04 缺口：唯一无显式自然宽断言的段型）
+    d.totalChars = 100;
+    d.encoding = L"UTF-8";
+    d.lineEnding = L"LF";
+    d.language = L"Python";
+    d.path = L"C:\\dir\\file.txt";  // 短路径：左组吃剩余宽，不参与右组挤压
+    sb.update(d);
+
+    struct SegCheck {
+        const wchar_t* name;
+        StatusBar::SegId id;
+        std::wstring text;
+    };
+    const SegCheck segs[] = {
+        {L"行列", StatusBar::SegId::LineCol, StatusLineColText(d)},
+        {L"已选", StatusBar::SegId::Selection, StatusSelectionText(d)},
+        {L"光标", StatusBar::SegId::CursorCount, StatusCursorCountText(d)},
+        {L"共", StatusBar::SegId::Total, StatusTotalText(d)},
+        {L"语言", StatusBar::SegId::Language, StatusLanguageText(d)},
+        {L"编码", StatusBar::SegId::Encoding, StatusEncodingText(d)},
+        {L"换行", StatusBar::SegId::LineEnd, StatusLineEndingText(d)},
+    };
+    for (const SegCheck& s : segs) {
+        CAPTURE(s.name, s.text);
+        const RECT r = sb.segmentRectForTest(s.id, client);
+        REQUIRE_FALSE(IsRectEmpty(&r));              // 全部可见（含光标 ×3）
+        CHECK(r.right - r.left == measure(s.text));  // 自然宽完整显示（不挤压）
+    }
+
+    sb.detach();
+}
+
+TEST_CASE("状态栏路径 tooltip：悬停 arm 与完整路径文本口径（TC-B08 补充）",
+          "[ui][statusbar]") {
+    PixelHost host;
+    StatusBar sb;
+    sb.attach(host.hwnd);
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    RECT client{};
+    GetClientRect(host.hwnd, &client);
+
+    const std::wstring fullPath =
+        L"C:\\very\\long\\directory\\structure\\that\\will\\be\\elided\\on\\"
+        L"the\\status\\bar\\but\\shown\\full\\in\\the\\tooltip\\nested\\"
+        L"deeply\\module\\main.cpp";
+    StatusData d;
+    d.hasDoc = true;
+    d.cursorLine = 1;
+    d.cursorColumn = 1;
+    d.totalChars = 10;
+    d.language = L"纯文本";
+    d.encoding = L"UTF-8";
+    d.lineEnding = L"LF";
+    d.path = fullPath;
+    sb.update(d);
+
+    const RECT pa = sb.pathRect(client);
+    REQUIRE_FALSE(IsRectEmpty(&pa));
+    const auto measure = [&](const std::wstring& s) {
+        return MeasureWithStatusFont(host.hwnd, s);
+    };
+    // 前提：完整路径放不下路径段（条上必然头部省略）→ tooltip 显示完整路径
+    // 才成为有效断言（tooltip 文本若被改成省略文本则此处后红）
+    REQUIRE(measure(fullPath) > static_cast<int>(pa.right - pa.left));
+
+    // 防扰约定（项目 AGENTS.md 测试防扰约定；累计总审 R1）：StatusBar::onTimer 以
+    // 物理光标（GetCursorPos）为 tooltip 锚点，自动化中不得移动物理光标、也不得
+    // 在用户光标处弹出真实 tooltip——本用例不调用 onTimer / 不做 TRACK 显示，不
+    // 断言 IsWindowVisible；只断言 (1) 悬停 arm 的 SetTimer/KillTimer 接通性
+    //（WM_TIMER 经消息队列可数）与 (2) 文本口径（完整路径）。
+    const HWND tip = FindOwnedTooltip(host.hwnd);
+    REQUIRE(tip != nullptr);                     // ManualTooltip 已为宿主建唯一工具
+    CHECK(SendMessageW(tip, TTM_GETTOOLCOUNT, 0, 0) == 1);  // 单工具 TRACK 注册
+
+    // —— 1) 命中区贴合路径段矩形（决策 A3）：组间空白点位不 arm 计时，路径段
+    //      点位 arm（PixelHost 为 DefWindowProc 不派发 onTimer，WM_TIMER 到达
+    //      与否经消息队列可数）——
+    const RECT lc = sb.segmentRectForTest(StatusBar::SegId::LineCol, client);
+    REQUIRE(!IsRectEmpty(&lc));
+    const POINT gapPt{(pa.right + lc.left) / 2, (pa.top + pa.bottom) / 2};
+    REQUIRE(gapPt.x > pa.right);                 // 采样点确在路径段矩形之外
+    sb.onMouseMove(gapPt);
+    CHECK(PumpCountHostTimers(host.hwnd, 600) == 0);  // 未命中不 arm（旧「命中区
+                                                       // 拉伸到可用宽」回归即红）
+    const POINT pathCenter{(pa.left + pa.right) / 2, (pa.top + pa.bottom) / 2};
+    sb.onMouseMove(pathCenter);
+    CHECK(PumpCountHostTimers(host.hwnd, 600) >= 1);  // 命中 arm 端到端接通
+    sb.onMouseMove(gapPt);                       // 离开路径段：KillTimer（下方 600ms 无 WM_TIMER）
+    CHECK(PumpCountHostTimers(host.hwnd, 600) == 0);
+    sb.onMouseLeave();
+
+    // —— 2) 文本口径（不 TRACK 显示）：StatusBar 交给 tooltip 的文本源 = StatusData::
+    //      path 完整路径（onTimer 直接透传 data_.path 给 ManualTooltip::show，非
+    //      省略文本）；ManualTooltip 的文本写入用独立实例以**离屏锚点** show
+    //      （锚点不在任何显示器 → 不钳制、窗口离屏不可见）后 TTM_GETTEXT 读回。
+    //      注（A13）：文本链路仅代码核对——statusbar.cpp onTimer 传 data_.path
+    //      由代码核对保证；下方独立实例写的是同一数据源（sb.data().path），本
+    //      断言（sb.data().path == fullPath）不具辨别力，仅作数据口径快照
+    CHECK(sb.data().path == fullPath);
+    {
+        ManualTooltip tt;  // 独立实例（StatusBar 私有 tooltip 仅经 onTimer 写入文本）
+        tt.create(host.hwnd);
+        REQUIRE(tt.valid());
+        tt.show(sb.data().path, POINT{-32000, -32000}, POINT{0, 0});  // 离屏：对用户不可见
+        RECT wr{};
+        GetWindowRect(tt.tooltipWindowForTest(), &wr);
+        CHECK((wr.right <= 0 && wr.bottom <= 0));  // 确在屏幕外
+        wchar_t buf[512] = {};
+        TOOLINFO ti{};
+        ti.cbSize = sizeof(ti);
+        ti.hwnd = host.hwnd;
+        ti.uId = 1;  // ManualTooltip::makeToolInfo 单工具口径
+        ti.lpszText = buf;
+        SendMessageW(tt.tooltipWindowForTest(), TTM_GETTEXT, static_cast<WPARAM>(512),
+                     reinterpret_cast<LPARAM>(&ti));
+        CHECK(std::wstring(buf) == fullPath);    // 完整路径（非省略文本）
+        tt.destroy();
     }
 
     sb.detach();
@@ -1809,15 +2090,15 @@ TEST_CASE("工具栏分隔间隔区：命中 -1、点击无命令、悬停不显
 
 // ---------------------------------------------------------------------------
 // 插入编号对话框（列模式填充编号，任务B）：ParseNumberingParams 纯函数 +
-// 真实窗口模态集成（onOpened 注入驱动，对齐 searchdialog 测试先例）。
+// 真实窗口非模态集成（onOpened 注入驱动 + OpenNumberingAndWait 泵至关闭）。
 //
 // 防扰：宿主离屏停泊（-32000，对齐 main.cpp --headless 的对话框锚定策略）
 // + WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW（不抢前台、无任务栏项）；对话框以
 // 宿主几何居中 → 一并离屏，对 Windows 可见（焦点语义成立）、对用户不可见；
-// 全部驱动经 SendMessage 同步完成，onOpened 末尾必关闭对话框（模态循环
-// 直接过站返回，不派发真实输入）。
+// 全部驱动经 SendMessage 同步完成，onOpened 末尾必关闭对话框（open 返回时
+// 已关闭、泵谓词立即成立，不派发真实输入）。
 //
-// 注意：进程内参数记忆（DEC-005）为文件级静态，以下模态用例依赖 Catch2
+// 注意：进程内参数记忆（DEC-005）为文件级静态，以下 open 用例依赖 Catch2
 // 默认的声明顺序执行（默认值用例在前、记忆用例在后）。
 // ---------------------------------------------------------------------------
 
@@ -1846,6 +2127,72 @@ std::wstring EditText(HWND edit) {
     wchar_t buf[128] = {};
     SendMessageW(edit, WM_GETTEXT, 128, reinterpret_cast<LPARAM>(buf));
     return buf;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// 非模态对话框驱动辅助（需求-弹窗非模态化）：open() 立即返回后泵消息至关闭，
+// 再读回调结果。onOpened 内同步关闭的用例在 open() 返回时已关闭，谓词立即
+// 成立——驱动保持 SendMessage 同步语义，不派发真实输入（防扰约定不变）。
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// PeekMessage 轮询泵消息直到谓词成立（上限 timeoutMs；超时返回谓词终值）
+bool PumpUntil(const std::function<bool()>& done, DWORD timeoutMs = 3000) {
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    for (;;) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        if (done()) return true;
+        if (GetTickCount64() >= deadline) return false;
+        Sleep(5);
+    }
+}
+
+// FontDialog 回调结果聚合（sel 初值 = prefill：accepted=false 不覆盖，与原
+// showModal 出参「取消保持原值」断言口径等价）
+struct FontRun {
+    bool accepted = false;
+    FontSelection sel;
+    int closedCount = 0;
+};
+
+// 打开字体对话框并泵至关闭（onOpened 由用例先行安装；回调按值记录进 run）
+FontRun OpenFontAndWait(FontDialog& dlg, HWND owner, const FontSelection& prefill) {
+    FontRun run;
+    run.sel = prefill;
+    dlg.open(owner, prefill, [&run](bool accepted, const FontSelection& sel) {
+        run.accepted = accepted;
+        if (accepted) run.sel = sel;
+        ++run.closedCount;
+    });
+    PumpUntil([&run, &dlg] { return run.closedCount >= 1 && !dlg.active(); });
+    return run;
+}
+
+// NumberingDialog 回调结果聚合（「确定写回」断言读回调值；取消用例按
+// accepted/closedCount 判定——取消侧回调不携带写回语义）
+struct NumRun {
+    bool accepted = false;
+    NumberingParams params{1, 1, false};
+    int closedCount = 0;
+};
+
+// 打开编号对话框并泵至关闭（onOpened 由用例先行安装）
+NumRun OpenNumberingAndWait(NumberingDialog& dlg, HWND owner) {
+    NumRun run;
+    dlg.open(owner, [&run](bool accepted, const NumberingParams& params) {
+        run.accepted = accepted;
+        if (accepted) run.params = params;
+        ++run.closedCount;
+    });
+    PumpUntil([&run, &dlg] { return run.closedCount >= 1 && !dlg.active(); });
+    return run;
 }
 
 }  // namespace
@@ -1930,7 +2277,7 @@ TEST_CASE("NumberingDialog 默认值 1/1/关，Enter 确定写回参数", "[ui][
     REQUIRE(host.hwnd != nullptr);
     NumberingDialog dlg;
     dlg.onOpened = [&]() {
-        // 本用例是进程内首个编号对话框模态：记忆态为初始默认（DEC-005）
+        // 本用例是进程内首个编号对话框打开：记忆态为初始默认（DEC-005）
         CHECK(dlg.dialogWindowForTest() != nullptr);
         CHECK(dlg.startEditForTest() != nullptr);
         CHECK(dlg.stepEditForTest() != nullptr);
@@ -1941,11 +2288,12 @@ TEST_CASE("NumberingDialog 默认值 1/1/关，Enter 确定写回参数", "[ui][
         // 输入框内 Enter（子类化拦截）= 默认按钮「确定」
         SendMessageW(dlg.startEditForTest(), WM_KEYDOWN, VK_RETURN, 0);
     };
-    NumberingParams params;
-    CHECK(dlg.showModal(host.hwnd, params));
-    CHECK(params.start == 1);
-    CHECK(params.step == 1);
-    CHECK_FALSE(params.padZero);
+    NumRun run = OpenNumberingAndWait(dlg, host.hwnd);
+    CHECK(run.accepted);
+    CHECK(run.closedCount == 1);  // 回调恰一次
+    CHECK(run.params.start == 1);
+    CHECK(run.params.step == 1);
+    CHECK_FALSE(run.params.padZero);
     CHECK_FALSE(dlg.active());
     CHECK(dlg.dialogWindowForTest() == nullptr);  // 关闭后句柄清理
 }
@@ -1973,11 +2321,12 @@ TEST_CASE("NumberingDialog 设输入、Tab 流转、Space 复选与按钮触发"
         SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(c.x, c.y));
         SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(c.x, c.y));
     };
-    NumberingParams params;
-    CHECK(dlg.showModal(host.hwnd, params));
-    CHECK(params.start == 10);
-    CHECK(params.step == -3);
-    CHECK(params.padZero);
+    NumRun run = OpenNumberingAndWait(dlg, host.hwnd);
+    CHECK(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.params.start == 10);
+    CHECK(run.params.step == -3);
+    CHECK(run.params.padZero);
 }
 
 TEST_CASE("NumberingDialog Esc 取消不写回参数", "[ui][numbering]") {
@@ -1987,11 +2336,9 @@ TEST_CASE("NumberingDialog Esc 取消不写回参数", "[ui][numbering]") {
     dlg.onOpened = [&]() {
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    NumberingParams params{42, -7, true};
-    CHECK_FALSE(dlg.showModal(host.hwnd, params));
-    CHECK(params.start == 42);   // 取消：调用方 params 原样
-    CHECK(params.step == -7);
-    CHECK(params.padZero);
+    NumRun run = OpenNumberingAndWait(dlg, host.hwnd);
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);  // 回调恰一次（取消侧不写回，见 finish(false, …)）
     CHECK_FALSE(dlg.active());
 }
 
@@ -2020,10 +2367,11 @@ TEST_CASE("NumberingDialog 非法输入：不关闭 + 状态行错误 + 焦点�
         SetWindowTextW(dlg.stepEditForTest(), L"2");
         SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
     };
-    NumberingParams params;
-    CHECK(dlg.showModal(host.hwnd, params));
-    CHECK(params.start == 5);
-    CHECK(params.step == 2);
+    NumRun run = OpenNumberingAndWait(dlg, host.hwnd);
+    CHECK(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.params.start == 5);
+    CHECK(run.params.step == 2);
     // padZero 本用例不动复选框：承接进程内记忆态（由记忆用例专测），不在此断言
 }
 
@@ -2044,20 +2392,19 @@ TEST_CASE("NumberingDialog 参数记忆：确定记忆、取消不记忆（DEC-0
         clickCheckBox();
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_RETURN, 0);
     };
-    NumberingParams p1;
-    CHECK(dlg.showModal(host.hwnd, p1));
-    CHECK(p1.start == 7);
-    CHECK(p1.step == 2);
+    NumRun r1 = OpenNumberingAndWait(dlg, host.hwnd);
+    CHECK(r1.accepted);
+    CHECK(r1.params.start == 7);
+    CHECK(r1.params.step == 2);
 
     // 第 2 轮：改中间态后 Esc 取消 → 不记忆、不写回
     dlg.onOpened = [&]() {
         SetWindowTextW(dlg.startEditForTest(), L"999");
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    NumberingParams cancelled{1, 1, false};
-    CHECK_FALSE(dlg.showModal(host.hwnd, cancelled));
-    CHECK(cancelled.start == 1);
-    CHECK(cancelled.step == 1);
+    NumRun cancelled = OpenNumberingAndWait(dlg, host.hwnd);
+    CHECK_FALSE(cancelled.accepted);
+    CHECK(cancelled.closedCount == 1);
 
     // 第 3 轮：预填上次确定值 7/2；再翻转一次复选框 → 确定值应为上次态的
     // 反相（证明复选框初值 = 上次确定值，而非每次重置）
@@ -2067,20 +2414,20 @@ TEST_CASE("NumberingDialog 参数记忆：确定记忆、取消不记忆（DEC-0
         clickCheckBox();
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_RETURN, 0);
     };
-    NumberingParams p2;
-    CHECK(dlg.showModal(host.hwnd, p2));
-    CHECK(p2.start == 7);
-    CHECK(p2.step == 2);
-    CHECK(p2.padZero == !p1.padZero);  // 复选框记忆 + 翻转生效
+    NumRun r2 = OpenNumberingAndWait(dlg, host.hwnd);
+    CHECK(r2.accepted);
+    CHECK(r2.params.start == 7);
+    CHECK(r2.params.step == 2);
+    CHECK(r2.params.padZero == !r1.params.padZero);  // 复选框记忆 + 翻转生效
 }
 
 TEST_CASE("NumberingDialog 双主题：EDIT 换肤色取自 CurrentPalette、双主题绘制稳健",
           "[ui][numbering]") {
     // TC-018：颜色全部经 CurrentPalette()（WM_CTLCOLOREDIT 的文字/背景画刷 +
-    // WM_PAINT 完整路径），深浅两主题分别打开均正常。真实路径中模态期间宿主
-    // 被禁用、无法切主题，故按「每轮独立打开」对齐生产语义（打开时按当前
-    // 主题建画刷/暗色类）。Esc 取消收场：不记忆中间态，不污染会话记忆静态
-    // （本用例为文件内最后一个编号对话框用例，声明顺序上无后续依赖）。
+    // WM_PAINT 完整路径），深浅两主题分别打开均正常。非模态后打开期间已可
+    // 即时切主题（TC-M08 直测），本用例仍按「每轮独立打开」对齐生产语义
+    //（打开时按当前主题建画刷/暗色类）。Esc 取消收场：不记忆中间态，不污染
+    // 会话记忆静态（本用例为最后一个依赖编号记忆态的用例，无后续依赖）。
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
     const bool darkBefore = IsDarkTheme();
@@ -2110,8 +2457,9 @@ TEST_CASE("NumberingDialog 双主题：EDIT 换肤色取自 CurrentPalette、双
             // Esc 取消（保持会话记忆不变）
             SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
         };
-        NumberingParams params;
-        CHECK_FALSE(dlg.showModal(host.hwnd, params));
+        NumRun run = OpenNumberingAndWait(dlg, host.hwnd);
+        CHECK_FALSE(run.accepted);
+        CHECK(run.closedCount == 1);
         // 两轮各自与当时 CurrentPalette 一致（SetTheme 分发正确）
         CHECK(bk == ToColorRef(CurrentPalette().contentBackground));
         CHECK(tx == ToColorRef(CurrentPalette().textPrimary));
@@ -2133,7 +2481,8 @@ TEST_CASE("NumberingDialog 双主题：EDIT 换肤色取自 CurrentPalette、双
 // 防扰与驱动方式对齐 NumberingDialog 用例段：复用同 TU 的离屏宿主
 // NumberingHost（-32000 + WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW，不抢前台）、
 // onOpened 注入驱动、SendMessageW 同步、onOpened 末尾必关闭对话框（Enter/
-// Esc，模态循环直接过站返回，不派发真实输入）。键入定位用 WM_CHAR 逐字符
+// Esc，open 返回时已关闭、泵谓词立即成立，不派发真实输入）。键入定位用
+// WM_CHAR 逐字符
 // 投递（用户键入路径，触发 CBN_EDITCHANGE → 首键入自动展开；WM_SETTEXT 为
 // 程序性写入，不触发）。展开的下拉为系统顶层弹出窗口，跟随对话框位于离屏
 // 坐标，不置前台、不抢焦点。枚举类用例只断言结构性质（非空/升序/无重复/
@@ -2217,7 +2566,7 @@ TEST_CASE("ParseFontSize 非法输入：错误文本统一且不写 out（TC-033
     fail(L"99999999999999999999");  // 超长溢出路径（提前截断）
 }
 
-// —— 字体对话框模态集成（TC-034~047 原生组合框语义改写；TC-110~123 新增）——
+// —— 字体对话框非模态集成（TC-034~047 原生组合框语义改写；TC-110~123 新增）——
 
 namespace {
 
@@ -2317,9 +2666,10 @@ TEST_CASE("FontDialog 原生组合框预填：结构/项数/编辑区高度/未�
               Scale(fontdialog_metrics::DropdownRowHeight, dpi));
         SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});  // Esc：参数原样不写回
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);                   // 回调恰一次
+    CHECK(run.sel == FontSelection{L"Consolas", 11});  // Esc：参数原样不写回
     CHECK_FALSE(dlg.active());
     CHECK(dlg.dialogWindowForTest() == nullptr);   // 关闭后句柄清理
     CHECK(dlg.fontComboForTest() == nullptr);
@@ -2338,11 +2688,12 @@ TEST_CASE("FontDialog 原生组合框合法输入确定写回（族名归一枚�
         SetWindowTextW(dlg.sizeEditForTest(), L"14");
         SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_RETURN, 0);  // 确定
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK(dlg.showModal(host.hwnd, sel));
-    CHECK(sel.family == CanonicalFontFamily(L"consolas").value_or(L""));  // 枚举拼写
-    CHECK(sel.family == L"Consolas");
-    CHECK(sel.sizePt == 14);
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel.family == CanonicalFontFamily(L"consolas").value_or(L""));  // 枚举拼写
+    CHECK(run.sel.family == L"Consolas");
+    CHECK(run.sel.sizePt == 14);
     CHECK_FALSE(dlg.active());
 }
 
@@ -2356,9 +2707,10 @@ TEST_CASE("FontDialog 原生组合框 Esc 取消不写回（TC-036）", "[ui][fo
         CHECK_FALSE(dlg.listVisibleForTest());  // 程序性写入不展开
         SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);  // 取消
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消：不写回、不改变设置
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel == FontSelection{L"Consolas", 11});  // 取消：不写回、不改变设置
     CHECK_FALSE(dlg.active());
 }
 
@@ -2377,9 +2729,10 @@ TEST_CASE("FontDialog 原生组合框未安装族名：不关闭 + 状态行错�
         // 随后 Esc 关闭：返回 false 且参数不变
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel == FontSelection{L"Consolas", 11});
 }
 
 TEST_CASE("FontDialog 原生组合框大小越界：不关闭 + 状态行错误 + 焦点回大小框（TC-038）",
@@ -2398,10 +2751,11 @@ TEST_CASE("FontDialog 原生组合框大小越界：不关闭 + 状态行错误 
         SetWindowTextW(dlg.sizeEditForTest(), L"16");
         SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_RETURN, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK(dlg.showModal(host.hwnd, sel));
-    CHECK(sel.sizePt == 16);
-    CHECK(sel.family == L"Consolas");
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel.sizePt == 16);
+    CHECK(run.sel.family == L"Consolas");
 }
 
 TEST_CASE("FontDialog 原生组合框收起态 ↓ 展开与展开态 ↓ 原生移动（TC-039/TC-114）",
@@ -2434,8 +2788,9 @@ TEST_CASE("FontDialog 原生组合框收起态 ↓ 展开与展开态 ↓ 原生
         CHECK_FALSE(dlg.listVisibleForTest());
         SendMessageW(fontEdit, WM_KEYDOWN, VK_ESCAPE, 0);  // 取消关闭
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
 }
 
 TEST_CASE("FontDialog 原生组合框展开态 Enter 收起不关、再 Enter 确定（TC-040/TC-115）",
@@ -2456,9 +2811,10 @@ TEST_CASE("FontDialog 原生组合框展开态 Enter 收起不关、再 Enter �
         CHECK(EditText(fontEdit) == highlighted);  // 编辑区 = 高亮项
         SendMessageW(fontEdit, WM_KEYDOWN, VK_RETURN, 0);  // 再 Enter：确定
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK(dlg.showModal(host.hwnd, sel));
-    CHECK(sel.family == L"Consolas");
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel.family == L"Consolas");
 }
 
 TEST_CASE("FontDialog 原生组合框展开态 Esc 仅收起、再 Esc 取消（TC-041/TC-116）",
@@ -2474,9 +2830,10 @@ TEST_CASE("FontDialog 原生组合框展开态 Esc 仅收起、再 Esc 取消（
         CHECK(dlg.active());                    // 对话框不关
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel == FontSelection{L"Consolas", 11});
 }
 
 TEST_CASE("FontDialog 原生组合框 Tab/Shift+Tab 流转与展开态收起（TC-043/TC-117）",
@@ -2509,8 +2866,9 @@ TEST_CASE("FontDialog 原生组合框 Tab/Shift+Tab 流转与展开态收起（T
         CHECK(GetFocus() == dlg.sizeEditForTest());
         SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
 
     // 第 2 轮：Tab×2 → 确定（虚拟焦点）→ Enter 触发确定
     dlg.onOpened = [&]() {
@@ -2518,8 +2876,10 @@ TEST_CASE("FontDialog 原生组合框 Tab/Shift+Tab 流转与展开态收起（T
         SendMessageW(dlg.sizeEditForTest(), WM_KEYDOWN, VK_TAB, 0);
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_RETURN, 0);
     };
-    CHECK(dlg.showModal(host.hwnd, sel));  // 合法值 Consolas/11 → 确定
-    CHECK(sel == FontSelection{L"Consolas", 11});
+    FontRun run2 = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK(run2.accepted);
+    CHECK(run2.closedCount == 1);
+    CHECK(run2.sel == FontSelection{L"Consolas", 11});
 
     // 第 3 轮：Tab×3 → 取消 → Space 触发取消
     dlg.onOpened = [&]() {
@@ -2528,9 +2888,10 @@ TEST_CASE("FontDialog 原生组合框 Tab/Shift+Tab 流转与展开态收起（T
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_TAB, 0);
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_SPACE, 0);
     };
-    sel = FontSelection{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+    FontRun run3 = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run3.accepted);
+    CHECK(run3.closedCount == 1);
+    CHECK(run3.sel == FontSelection{L"Consolas", 11});  // 取消不写回
 }
 
 TEST_CASE("FontDialog 原生组合框大小框 ↓：展开高亮当前值、原生移动、提交档位（TC-044）",
@@ -2553,9 +2914,10 @@ TEST_CASE("FontDialog 原生组合框大小框 ↓：展开高亮当前值、原
         CHECK(EditText(sizeEdit) == L"12");
         SendMessageW(sizeEdit, WM_KEYDOWN, VK_RETURN, 0);  // 确定
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK(dlg.showModal(host.hwnd, sel));
-    CHECK(sel.sizePt == 12);
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel.sizePt == 12);
 }
 
 TEST_CASE("FontDialog 原生组合框展开态列表外点击收起且不触发确定（TC-045/TC-119）",
@@ -2581,23 +2943,26 @@ TEST_CASE("FontDialog 原生组合框展开态列表外点击收起且不触发�
         CHECK(dlg.statusTextForTest().empty());  // 未触发确定（无校验错误）
         SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel == FontSelection{L"Consolas", 11});
 }
 
-TEST_CASE("FontDialog 原生组合框模态期间禁用宿主、关闭后恢复（TC-046）", "[ui][fontdialog]") {
+TEST_CASE("FontDialog 原生组合框打开期间宿主保持可用、关闭后仍启用（TC-046 反转）",
+          "[ui][fontdialog]") {
     NumberingHost host;
     REQUIRE(host.hwnd != nullptr);
     REQUIRE(IsWindowEnabled(host.hwnd));
     FontDialog dlg;
     dlg.onOpened = [&]() {
-        CHECK_FALSE(IsWindowEnabled(host.hwnd));  // 期间 owner 被禁用
+        CHECK(IsWindowEnabled(host.hwnd));  // 非模态：打开期间宿主保持可用
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(IsWindowEnabled(host.hwnd));  // 关闭后恢复启用
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(IsWindowEnabled(host.hwnd));  // 关闭后仍启用（原模态禁用语义反转）
     CHECK_FALSE(dlg.active());
 }
 
@@ -2608,7 +2973,7 @@ TEST_CASE("FontDialog 原生组合框 WM_DPICHANGED 重建：Scale 几何/收起
     FontDialog dlg;
     dlg.onOpened = [&]() {
         const HWND hwnd = dlg.dialogWindowForTest();
-        // 采样点放重建轮前后：showModal 整轮的 GetGuiResources 差值含系统侧
+        // 采样点放重建轮前后：open 整轮的 GetGuiResources 差值含系统侧
         // 对象（EDIT caret / DWM / 主题句柄），不宜做硬断言；字体重建轮只有
         // DeleteObject/CreateFontW，泄漏立即暴露
         const auto gdi = [&] {
@@ -2659,8 +3024,9 @@ TEST_CASE("FontDialog 原生组合框 WM_DPICHANGED 重建：Scale 几何/收起
         CHECK(gdi() == gdiBefore);
         SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
 }
 
 TEST_CASE("FontDialog 原生组合框应用失活时收起展开下拉（F2/TC-123）", "[ui][fontdialog]") {
@@ -2680,9 +3046,10 @@ TEST_CASE("FontDialog 原生组合框应用失活时收起展开下拉（F2/TC-1
         // Esc 关闭（此时下拉已收，Esc 直达取消）
         SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel == FontSelection{L"Consolas", 11});  // 取消不写回
 }
 
 // —— 键入定位与箭头点击（TC-111/112/113/118/121 新增；原生组合框语义）——
@@ -2732,9 +3099,10 @@ TEST_CASE("FontDialog 原生组合框键入定位：C → Con（TC-111/TC-112）
         CHECK_FALSE(dlg.listVisibleForTest());
         SendMessageW(fontEdit, WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel == FontSelection{L"Consolas", 11});  // 取消不写回
 }
 
 TEST_CASE("FontDialog 原生组合框 WM_SETTEXT 预填不触发展开（TC-113）", "[ui][fontdialog]") {
@@ -2742,7 +3110,7 @@ TEST_CASE("FontDialog 原生组合框 WM_SETTEXT 预填不触发展开（TC-113�
     REQUIRE(host.hwnd != nullptr);
     FontDialog dlg;
     dlg.onOpened = [&]() {
-        // showModal 预填路径（enChangeGuard_ 抑制）：打开即未展开
+        // open 预填路径（enChangeGuard_ 抑制）：打开即未展开
         CHECK_FALSE(dlg.listVisibleForTest());
         CHECK_FALSE(Dropped(dlg.fontComboForTest()));
         CHECK_FALSE(Dropped(dlg.sizeComboForTest()));
@@ -2753,9 +3121,10 @@ TEST_CASE("FontDialog 原生组合框 WM_SETTEXT 预填不触发展开（TC-113�
         CHECK_FALSE(dlg.listVisibleForTest());
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel == FontSelection{L"Consolas", 11});
 }
 
 TEST_CASE("FontDialog 原生组合框非 WM_CHAR 编辑路径不自动展开（TC-124）",
@@ -2780,9 +3149,10 @@ TEST_CASE("FontDialog 原生组合框非 WM_CHAR 编辑路径不自动展开（T
         CHECK(EditText(fontEdit) == L"Segoe UI");  // 文本保留（无重同步覆盖）
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel == FontSelection{L"Consolas", 11});  // 取消不写回
 }
 
 TEST_CASE("FontDialog 原生组合框箭头区点击展开/收起（TC-118）", "[ui][fontdialog]") {
@@ -2822,9 +3192,10 @@ TEST_CASE("FontDialog 原生组合框箭头区点击展开/收起（TC-118）", 
         CHECK(dlg.statusTextForTest().empty());
         SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel == FontSelection{L"Consolas", 11});
 }
 
 TEST_CASE("FontDialog 原生组合框大小框键入 '2' 定位首个 2 前缀档位（TC-121）",
@@ -2846,9 +3217,10 @@ TEST_CASE("FontDialog 原生组合框大小框键入 '2' 定位首个 2 前缀�
         CHECK_FALSE(dlg.listVisibleForTest());
         SendMessageW(sizeEdit, WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel == FontSelection{L"Consolas", 11});  // 取消不写回
 }
 
 // —— 补测（独立测试 T 轮追加）：DEC-023 成立前提「展开后焦点仍在内嵌编辑框」
@@ -2884,9 +3256,10 @@ TEST_CASE("FontDialog 原生组合框展开后焦点仍在内嵌编辑框 + 非 
         CHECK_FALSE(dlg.listVisibleForTest());
         SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel == FontSelection{L"Consolas", 11});  // 取消不写回
 
     // 第 2 轮：收起态 EM_REPLACESEL 未安装族名 → 不自动展开、文本保持；确定
     // 校验按编辑区文本报错并回焦点（校验链路按文本的间接验证；预览绘制无
@@ -2904,9 +3277,10 @@ TEST_CASE("FontDialog 原生组合框展开后焦点仍在内嵌编辑框 + 非 
         CHECK(GetFocus() == dlg.fontEditForTest());  // 焦点回首个非法框
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    sel = FontSelection{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+    FontRun run2 = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run2.accepted);
+    CHECK(run2.closedCount == 1);
+    CHECK(run2.sel == FontSelection{L"Consolas", 11});  // 取消不写回
 }
 
 // TC-125U：onEditChar 的「键入无前缀匹配 → 自动收起」分支补钉（F-3；编号用
@@ -2953,7 +3327,877 @@ TEST_CASE("FontDialog 原生组合框键入无前缀匹配自动收起（TC-125U
         CHECK(dlg.active());  // 对话框未关闭
         SendMessageW(dlg.dialogWindowForTest(), WM_KEYDOWN, VK_ESCAPE, 0);
     };
-    FontSelection sel{L"Consolas", 11};
-    CHECK_FALSE(dlg.showModal(host.hwnd, sel));
-    CHECK(sel == FontSelection{L"Consolas", 11});  // 取消不写回
+    FontRun run = OpenFontAndWait(dlg, host.hwnd, FontSelection{L"Consolas", 11});
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(run.sel == FontSelection{L"Consolas", 11});  // 取消不写回
 }
+
+// ---------------------------------------------------------------------------
+// 弹窗非模态化新增用例（需求-弹窗非模态化，测试用例 TC-M01~M09）：非模态
+// open 立即返回、宿主保持可用、owner 归属、重复 open 幂等、提示队列依次
+// 显示、模态确认框原语义回归（TC-M06）、GDI 稳定（TC-M07）、打开期间切主题
+//（TC-M08）、宿主销毁静默路径与 close 幂等（TC-M09）。
+// 防扰沿用本 TU 既有约定：离屏宿主（-32000）+ WS_EX_NOACTIVATE，驱动全部
+// SendMessage 同步完成（close 同步销毁 + 回调，泵谓词立即成立）。
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// 线程内指定窗口类的窗口计数（TC-M04「同窗口类计数 == 1」观测入口；
+// 口径同 FontDialog 段 DroppedListWindow 的线程枚举）
+struct ClassCountCtx {
+    const wchar_t* cls;
+    int count;
+};
+BOOL CALLBACK CountClassProc(HWND hwnd, LPARAM lp) {
+    auto* ctx = reinterpret_cast<ClassCountCtx*>(lp);
+    wchar_t buf[64] = {};
+    if (GetClassNameW(hwnd, buf, 64) && lstrcmpW(buf, ctx->cls) == 0) ++ctx->count;
+    return TRUE;
+}
+int CountThreadWindowsOfClass(const wchar_t* cls) {
+    ClassCountCtx ctx{cls, 0};
+    EnumThreadWindows(GetCurrentThreadId(), CountClassProc,
+                      reinterpret_cast<LPARAM>(&ctx));
+    return ctx.count;
+}
+
+// TC-M04/M08/M09 最小桩客户端：SearchDialogClient 各虚函数空实现 + 调用计数
+//（OnClosed 观测「用户关闭恰一次 / 宿主销毁不触发」）
+class StubSearchClient : public SearchDialogClient {
+public:
+    std::wstring pattern;
+    int closedCount = 0;
+    std::wstring GetPattern() override { return pattern; }
+    void SetPattern(const std::wstring& p) override { pattern = p; }
+    std::wstring GetReplacement() override { return {}; }
+    void SetReplacement(const std::wstring&) override {}
+    bool GetOption(int) override { return false; }
+    void SetOption(int, bool) override {}
+    SearchDialogState GetState() override { return {}; }
+    void FindNext() override {}
+    void FindPrev() override {}
+    void SelectCurrent() override {}
+    bool SelectionIsCurrentMatch() override { return false; }
+    bool ReplaceCurrent() override { return false; }
+    int ReplaceAll() override { return 0; }
+    void OnClosed() override { ++closedCount; }
+};
+
+// 双按钮提示/确认框规格（1=确定默认按钮，2=取消/Esc id）
+DialogSpec MakeTwoButtonSpec(const wchar_t* message) {
+    DialogSpec spec;
+    spec.title = L"测试弹窗";
+    spec.message = message;
+    spec.buttons = {{L"确定", 1, true}, {L"取消", 2, false}};
+    spec.escId = 2;
+    return spec;
+}
+
+}  // namespace
+
+// TC-M01/TC-M02（FontDialog 侧）：open 立即返回——打开态下宿主保持可用、
+// owned 弹层归属宿主；Esc 后 active() 假、回调 (false) 恰一次、各 ForTest
+// 句柄清空；Enter 后回调 (true, sel) 写回族名/字号（原 TC-035 等价语义）。
+TEST_CASE("FontDialog 非模态：open 立即返回、宿主可用、Esc/Enter 回调恰一次（TC-M01/TC-M02）",
+          "[ui][dialog][fontdialog]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    FontDialog dlg;
+    FontRun run;
+    run.sel = FontSelection{L"Consolas", 11};  // 初值 = prefill（取消不写回断言口径）
+
+    // —— TC-M01：Esc 取消 ——
+    dlg.open(host.hwnd, FontSelection{L"Consolas", 11},
+             [&run](bool accepted, const FontSelection& sel) {
+                 run.accepted = accepted;
+                 if (accepted) run.sel = sel;
+                 ++run.closedCount;
+             });
+    // open 立即返回：对话框已打开且宿主保持可用（模态 EnableWindow(FALSE) 反转）
+    CHECK(dlg.active());
+    CHECK(IsWindowEnabled(host.hwnd) != FALSE);
+    CHECK(GetWindow(dlg.hwnd(), GW_OWNER) == host.hwnd);  // owned 弹层归属宿主
+    CHECK(dlg.dialogWindowForTest() == dlg.hwnd());       // 两钩子同一窗口
+    SendMessageW(dlg.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    CHECK(PumpUntil([&run] { return run.closedCount == 1; }));
+    CHECK_FALSE(dlg.active());
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);                          // 回调恰一次
+    CHECK(run.sel == FontSelection{L"Consolas", 11});     // 取消不写回
+    CHECK(dlg.dialogWindowForTest() == nullptr);
+    CHECK(dlg.fontComboForTest() == nullptr);
+    CHECK(dlg.fontEditForTest() == nullptr);
+    CHECK(dlg.sizeEditForTest() == nullptr);
+
+    // —— TC-M02：Enter 确定 ——
+    run = FontRun{};
+    run.sel = FontSelection{L"Consolas", 11};
+    dlg.open(host.hwnd, FontSelection{L"Consolas", 11},
+             [&run](bool accepted, const FontSelection& sel) {
+                 run.accepted = accepted;
+                 if (accepted) run.sel = sel;
+                 ++run.closedCount;
+             });
+    REQUIRE(dlg.active());
+    SendMessageW(dlg.fontEditForTest(), WM_KEYDOWN, VK_RETURN, 0);
+    CHECK(PumpUntil([&run] { return run.closedCount == 1; }));
+    CHECK(run.accepted);
+    CHECK(run.sel == FontSelection{L"Consolas", 11});     // 确定写回（枚举拼写/字号）
+    CHECK(run.closedCount == 1);
+    CHECK(dlg.dialogWindowForTest() == nullptr);
+}
+
+// TC-M02/TC-M03（NumberingDialog 侧，与测试用例 TC-M03 等价）：open 立即返回
+// 同款不变式；Esc 回调 (false) 恰一次；Enter 回调 (true, params) 写回（显式
+// 设值，不依赖 DEC-005 记忆态；参数记忆语义由既有用例专测）。
+TEST_CASE("NumberingDialog 非模态：open 立即返回、宿主可用、Esc/Enter 回调恰一次（TC-M02/TC-M03）",
+          "[ui][dialog][numbering]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    NumberingDialog dlg;
+    NumRun run;
+    const auto reopen = [&]() {
+        run = NumRun{};
+        dlg.open(host.hwnd, [&run](bool accepted, const NumberingParams& params) {
+            run.accepted = accepted;
+            if (accepted) run.params = params;
+            ++run.closedCount;
+        });
+    };
+
+    reopen();
+    CHECK(dlg.active());
+    CHECK(IsWindowEnabled(host.hwnd) != FALSE);
+    CHECK(GetWindow(dlg.hwnd(), GW_OWNER) == host.hwnd);
+
+    // Esc 取消
+    SendMessageW(dlg.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    CHECK(PumpUntil([&run] { return run.closedCount == 1; }));
+    CHECK_FALSE(dlg.active());
+    CHECK_FALSE(run.accepted);
+    CHECK(run.closedCount == 1);
+    CHECK(dlg.dialogWindowForTest() == nullptr);
+    CHECK(dlg.startEditForTest() == nullptr);
+
+    // Enter 确定：显式设置 5/2，回调写回
+    reopen();
+    REQUIRE(dlg.active());
+    SetWindowTextW(dlg.startEditForTest(), L"5");
+    SetWindowTextW(dlg.stepEditForTest(), L"2");
+    SendMessageW(dlg.hwnd(), WM_KEYDOWN, VK_RETURN, 0);
+    CHECK(PumpUntil([&run] { return run.closedCount == 1; }));
+    CHECK(run.accepted);
+    CHECK(run.params.start == 5);
+    CHECK(run.params.step == 2);
+    CHECK(run.closedCount == 1);
+}
+
+// TC-M04（需求-弹窗非模态化）：已打开时重复 open——同窗口类计数为 1、不重建、
+// 不覆盖用户输入、不替换回调，置前并聚焦首个输入框（Search/Font/Numbering 各一）。
+TEST_CASE("重复 open：同窗口类计数 1、输入不覆盖、回调不替换、焦点回首框（TC-M04）",
+          "[ui][dialog][search][fontdialog][numbering]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+
+    // —— SearchDialog（桩客户端）——
+    {
+        StubSearchClient client;
+        SearchDialog dlg;
+        dlg.setClient(&client);
+        dlg.open(host.hwnd, false);
+        REQUIRE(dlg.active());
+        SetWindowTextW(dlg.findEditForTest(), L"xyz");  // EN_CHANGE → SetPattern
+        dlg.open(host.hwnd, false);  // 重复 open：不重建、不覆盖输入
+        CHECK(CountThreadWindowsOfClass(L"QcnoteSearchDialogWindow") == 1);
+        CHECK(dlg.active());
+        CHECK(EditText(dlg.findEditForTest()) == L"xyz");  // 输入未被覆盖
+        CHECK(client.pattern == L"xyz");
+        CHECK(GetFocus() == dlg.findEditForTest());        // 聚焦查找框
+        SendMessageW(dlg.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+        CHECK(PumpUntil([&dlg] { return !dlg.active(); }));
+        CHECK(client.closedCount == 1);                    // OnClosed 恰一次
+    }
+
+    // —— FontDialog ——
+    {
+        FontDialog dlg;
+        FontRun run;
+        int secondCbCount = 0;
+        dlg.open(host.hwnd, FontSelection{L"Consolas", 11},
+                 [&run](bool accepted, const FontSelection& sel) {
+                     run.accepted = accepted;
+                     if (accepted) run.sel = sel;
+                     ++run.closedCount;
+                 });
+        REQUIRE(dlg.active());
+        SetWindowTextW(dlg.fontEditForTest(), L"Segoe UI");  // 程序性写入（不展开）
+        dlg.open(host.hwnd, FontSelection{L"Arial", 20},     // 不同 prefill 不覆盖输入
+                 [&secondCbCount](bool, const FontSelection&) { ++secondCbCount; });
+        CHECK(CountThreadWindowsOfClass(L"QcnoteFontDialog") == 1);
+        CHECK(EditText(dlg.fontEditForTest()) == L"Segoe UI");
+        CHECK(GetFocus() == dlg.fontEditForTest());          // 聚焦字体框
+        SendMessageW(dlg.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+        CHECK(PumpUntil([&run, &dlg] { return run.closedCount == 1 && !dlg.active(); }));
+        CHECK_FALSE(run.accepted);
+        CHECK(secondCbCount == 0);                           // 回调未被替换（原回调恰一次）
+    }
+
+    // —— NumberingDialog ——
+    {
+        NumberingDialog dlg;
+        NumRun run;
+        int secondCbCount = 0;
+        dlg.open(host.hwnd, [&run](bool accepted, const NumberingParams& params) {
+            run.accepted = accepted;
+            if (accepted) run.params = params;
+            ++run.closedCount;
+        });
+        REQUIRE(dlg.active());
+        SetWindowTextW(dlg.startEditForTest(), L"9");
+        dlg.open(host.hwnd,
+                 [&secondCbCount](bool, const NumberingParams&) { ++secondCbCount; });
+        CHECK(CountThreadWindowsOfClass(L"QcnoteNumberingDialogWindow") == 1);
+        CHECK(EditText(dlg.startEditForTest()) == L"9");     // 输入未被覆盖
+        CHECK(GetFocus() == dlg.startEditForTest());         // 聚焦起始值框
+        SendMessageW(dlg.hwnd(), WM_KEYDOWN, VK_RETURN, 0);
+        CHECK(PumpUntil([&run, &dlg] { return run.closedCount == 1 && !dlg.active(); }));
+        CHECK(run.accepted);
+        CHECK(run.params.start == 9);                        // 原回调收到写回值
+        CHECK(secondCbCount == 0);
+    }
+}
+
+// TC-M05（需求-弹窗非模态化）：DialogHost::show 非模态提示——不禁用宿主；
+// 同一实例已有提示在显示时第二条入队（queuedCountForTest()==1），第一条关闭
+// 后自动接续显示；Enter 得 onClosed(默认按钮 id)，Esc 得 onClosed(escId)；
+// 窗口类名为 QcnoteNoticeWindow（A5：与模态框类名独立可区分）。
+TEST_CASE("DialogHost 非模态提示：不禁用宿主、两条依次显示、Enter/Esc 回调 id（TC-M05）",
+          "[ui][dialog]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    DialogHost notices;
+    int closedCount = 0;
+    int lastId = 0;
+    const auto onClose = [&](int id) {
+        ++closedCount;
+        lastId = id;
+    };
+
+    notices.show(host.hwnd, MakeTwoButtonSpec(L"第一条提示"), onClose);
+    CHECK(notices.active());
+    CHECK(IsWindowEnabled(host.hwnd) != FALSE);          // 不禁用宿主
+    CHECK(notices.queuedCountForTest() == 0);
+    {
+        wchar_t cls[64] = {};
+        GetClassNameW(notices.hwnd(), cls, 64);
+        CHECK(std::wstring(cls) == L"QcnoteNoticeWindow");
+    }
+
+    notices.show(host.hwnd, MakeTwoButtonSpec(L"第二条提示"), onClose);  // 入队
+    CHECK(notices.queuedCountForTest() == 1);
+    CHECK(IsWindowEnabled(host.hwnd) != FALSE);
+
+    // Enter 关闭第一条：onClosed(默认按钮 id=1)，第二条自动接续显示
+    SendMessageW(notices.hwnd(), WM_KEYDOWN, VK_RETURN, 0);
+    CHECK(PumpUntil([&] { return closedCount == 1 && notices.active(); }));
+    CHECK(lastId == 1);
+    CHECK(notices.queuedCountForTest() == 0);
+
+    // Esc 关闭第二条：onClosed(escId=2)
+    SendMessageW(notices.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    CHECK(PumpUntil([&] { return closedCount == 2 && !notices.active(); }));
+    CHECK(lastId == 2);
+    CHECK(notices.queuedCountForTest() == 0);
+    CHECK(notices.lastResultForTest() == 2);
+}
+
+// TC-M06（需求-弹窗非模态化）：DialogHost::showModal 原语义回归——决策类
+// 确认框模态期间宿主禁用（EnableWindow(FALSE)），Esc 关闭后恢复启用。
+TEST_CASE("DialogHost showModal：模态期间宿主禁用、关闭后恢复（TC-M06）",
+          "[ui][dialog]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    REQUIRE(IsWindowEnabled(host.hwnd));
+    DialogHost modal;
+    const DialogSpec spec = MakeTwoButtonSpec(L"确认框");
+    modal.onOpened = [&]() {
+        CHECK_FALSE(IsWindowEnabled(host.hwnd));  // 模态期间宿主被禁用（原语义）
+        SendMessageW(modal.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    };
+    const int result = modal.showModal(host.hwnd, spec);
+    CHECK(result == spec.escId);              // Esc → escId
+    CHECK(IsWindowEnabled(host.hwnd));        // 关闭后恢复启用
+    CHECK_FALSE(modal.active());
+    CHECK(modal.dialogWindowForTest() == nullptr);
+}
+
+// TC-M07（需求-弹窗非模态化）：三个工具对话框 open/close 循环 3 次，GDI 对象
+// 数（GetGuiResources GR_GDIOBJECTS）不增。Font 用例不展开下拉（首次展开会
+// 惰性分配系统侧对象、实测净增 +2 且收起后保留——TC-047 同款口径）。每类先
+// 热身一轮，一次性系统侧分配计入基线，再取基线循环断言。
+TEST_CASE("GDI 对象数：open/close 循环不增（TC-M07）",
+          "[ui][dialog][fontdialog][numbering][search]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    const auto gdi = [] { return GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS); };
+    const auto pumpAll = [] {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    };
+
+    // —— 热身一轮（一次性系统侧分配不计入循环断言）——
+    {
+        FontDialog fd;
+        FontRun warm = OpenFontAndWait(fd, host.hwnd, FontSelection{L"Consolas", 11});
+        CHECK_FALSE(warm.accepted);
+        NumberingDialog nd;
+        NumRun warmN = OpenNumberingAndWait(nd, host.hwnd);
+        CHECK_FALSE(warmN.accepted);
+        StubSearchClient warmClient;
+        SearchDialog sd;
+        sd.setClient(&warmClient);
+        sd.open(host.hwnd, false);
+        REQUIRE(sd.active());
+        sd.close();
+        REQUIRE_FALSE(sd.active());
+        pumpAll();
+    }
+    const DWORD baseline = gdi();
+
+    for (int i = 0; i < 3; ++i) {
+        FontDialog fd;
+        FontRun r = OpenFontAndWait(fd, host.hwnd, FontSelection{L"Consolas", 11});
+        CHECK_FALSE(r.accepted);
+        NumberingDialog nd;
+        NumRun rn = OpenNumberingAndWait(nd, host.hwnd);
+        CHECK_FALSE(rn.accepted);
+        StubSearchClient client;
+        SearchDialog sd;
+        sd.setClient(&client);
+        sd.open(host.hwnd, false);
+        REQUIRE(sd.active());
+        sd.close();
+        REQUIRE_FALSE(sd.active());
+    }
+    pumpAll();
+    CHECK(gdi() == baseline);
+}
+
+// TC-M08（需求-弹窗非模态化）：四类对话框打开期间切主题——SetTheme +
+// onThemeChanged 后 QueryImmersiveDark 与主题一致；Search/Numbering 经
+// WM_CTLCOLOREDIT 取画刷色 == 对应主题 contentBackground（文字 == textPrimary）；
+// ApplyDarkExplorerThemeClass 返回 true（uxtheme 路径可用，EDIT 视觉类切换）；
+// 双主题 WM_PAINT 完整绘制路径不崩溃（离屏可见窗口可落地，同 Numbering 双主题
+// 用例手法）。
+TEST_CASE("对话框打开期间切主题：DWM/EDIT 换肤/视觉类返回值/双主题绘制（TC-M08）",
+          "[ui][dialog][fontdialog][numbering][search][theme]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    const bool darkBefore = IsDarkTheme();
+
+    // 四类同时打开（非模态语义：同宿主多弹层并存）
+    FontDialog fd;
+    int fdClosed = 0;
+    fd.open(host.hwnd, FontSelection{L"Consolas", 11},
+            [&](bool, const FontSelection&) { ++fdClosed; });
+    REQUIRE(fd.active());
+    NumberingDialog nd;
+    int ndClosed = 0;
+    nd.open(host.hwnd, [&](bool, const NumberingParams&) { ++ndClosed; });
+    REQUIRE(nd.active());
+    StubSearchClient client;
+    SearchDialog sd;
+    sd.setClient(&client);
+    sd.open(host.hwnd, false);
+    REQUIRE(sd.active());
+    DialogHost notices;
+    int noticeClosed = 0;
+    notices.show(host.hwnd, MakeTwoButtonSpec(L"主题切换中的提示"),
+                 [&](int) { ++noticeClosed; });
+    REQUIRE(notices.active());
+
+    // WM_CTLCOLOREDIT 采样（哨兵色喂入 → 读回文字/背景画刷色，同既有手法）
+    const auto sampleEdit = [&](HWND parent, HWND edit, COLORREF& tx, COLORREF& bk) {
+        HDC dc = GetDC(edit);
+        REQUIRE(dc != nullptr);
+        SetTextColor(dc, RGB(255, 0, 255));
+        SetBkColor(dc, RGB(255, 0, 255));
+        const LRESULT brush = SendMessageW(parent, WM_CTLCOLOREDIT,
+                                           reinterpret_cast<WPARAM>(dc),
+                                           reinterpret_cast<LPARAM>(edit));
+        tx = GetTextColor(dc);
+        LOGBRUSH lb{};
+        if (brush) GetObject(reinterpret_cast<HBRUSH>(brush), sizeof(lb), &lb);
+        bk = lb.lbColor;
+        ReleaseDC(edit, dc);
+    };
+
+    for (int round = 0; round < 2; ++round) {
+        const bool dark = (round == 0);
+        SetTheme(dark);
+        fd.onThemeChanged();
+        nd.onThemeChanged();
+        sd.onThemeChanged();
+        notices.onThemeChanged();
+        // DWM 沉浸式暗色属性与主题一致
+        CHECK(QueryImmersiveDark(fd.hwnd()) == dark);
+        CHECK(QueryImmersiveDark(nd.hwnd()) == dark);
+        CHECK(QueryImmersiveDark(sd.hwnd()) == dark);
+        CHECK(QueryImmersiveDark(notices.hwnd()) == dark);
+        // EDIT 视觉样式类切换（uxtheme 动态路径可用：返回 true）
+        CHECK(ApplyDarkExplorerThemeClass(sd.findEditForTest(), dark));
+        CHECK(ApplyDarkExplorerThemeClass(nd.startEditForTest(), dark));
+        // EDIT 换肤：背景画刷/文字色 == 当时主题 contentBackground/textPrimary
+        COLORREF sTx = 0, sBk = 0, nTx = 0, nBk = 0;
+        sampleEdit(sd.hwnd(), sd.findEditForTest(), sTx, sBk);
+        sampleEdit(nd.hwnd(), nd.startEditForTest(), nTx, nBk);
+        CHECK(sBk == ToColorRef(CurrentPalette().contentBackground));
+        CHECK(sTx == ToColorRef(CurrentPalette().textPrimary));
+        CHECK(nBk == ToColorRef(CurrentPalette().contentBackground));
+        CHECK(nTx == ToColorRef(CurrentPalette().textPrimary));
+        // 双主题 WM_PAINT 完整绘制路径不崩溃
+        SendMessageW(fd.hwnd(), WM_PAINT, 0, 0);
+        SendMessageW(nd.hwnd(), WM_PAINT, 0, 0);
+        SendMessageW(sd.hwnd(), WM_PAINT, 0, 0);
+        SendMessageW(notices.hwnd(), WM_PAINT, 0, 0);
+        CHECK(IsDarkTheme() == dark);
+    }
+
+    SetTheme(darkBefore);  // 恢复进程初始主题（用例隔离）
+    // 逐一 Esc 关闭（同步），回调各恰一次
+    SendMessageW(notices.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    SendMessageW(sd.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    SendMessageW(nd.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    SendMessageW(fd.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    CHECK(PumpUntil([&] {
+        return !fd.active() && !nd.active() && !sd.active() && !notices.active();
+    }));
+    CHECK(fdClosed == 1);
+    CHECK(ndClosed == 1);
+    CHECK(noticeClosed == 1);
+}
+
+// TC-M09（需求-弹窗非模态化）：宿主销毁路径——对话框打开后 DestroyWindow(host)
+//（系统先销毁 owned 窗口）：active() 复位为假、回调不触发、GDI 回基线；对象
+// 可再次 open；close() 幂等（连调两次不崩溃、回调恰一次）。SearchDialog 经
+// 最小桩客户端验证 Esc 触发 OnClosed 恰一次、宿主销毁时不触发。
+TEST_CASE("宿主销毁路径：active 复位、回调不触发、GDI 回基线、close 幂等（TC-M09）",
+          "[ui][dialog][fontdialog][numbering][search]") {
+    const auto gdi = [] { return GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS); };
+    const auto pumpAll = [] {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    };
+
+    // —— 热身：一次性系统侧分配计入基线（TC-M07 同款口径）——
+    {
+        NumberingHost warmHost;
+        REQUIRE(warmHost.hwnd != nullptr);
+        FontDialog fd;
+        OpenFontAndWait(fd, warmHost.hwnd, FontSelection{L"Consolas", 11});
+        NumberingDialog nd;
+        OpenNumberingAndWait(nd, warmHost.hwnd);
+        StubSearchClient c;
+        SearchDialog sd;
+        sd.setClient(&c);
+        sd.open(warmHost.hwnd, false);
+        sd.close();
+        DialogHost n;
+        n.show(warmHost.hwnd, MakeTwoButtonSpec(L"热身"), {});
+        REQUIRE(n.active());
+        n.close();
+        REQUIRE_FALSE(n.active());
+        pumpAll();
+    }
+
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    const DWORD baseline = gdi();
+
+    // 四类同时打开
+    FontDialog fd;
+    int fdClosed = 0;
+    fd.open(host.hwnd, FontSelection{L"Consolas", 11},
+            [&](bool, const FontSelection&) { ++fdClosed; });
+    REQUIRE(fd.active());
+    NumberingDialog nd;
+    int ndClosed = 0;
+    nd.open(host.hwnd, [&](bool, const NumberingParams&) { ++ndClosed; });
+    REQUIRE(nd.active());
+    StubSearchClient client;
+    SearchDialog sd;
+    sd.setClient(&client);
+    sd.open(host.hwnd, false);
+    REQUIRE(sd.active());
+    const int closedBefore = client.closedCount;
+    DialogHost notices;
+    int noticeClosed = 0;
+    notices.show(host.hwnd, MakeTwoButtonSpec(L"宿主退出提示"),
+                 [&](int) { ++noticeClosed; });
+    REQUIRE(notices.active());
+
+    // 宿主销毁：系统先销毁 owned 窗口 → WM_DESTROY 静默路径（不回调）
+    DestroyWindow(host.hwnd);
+    CHECK(PumpUntil([&] {
+        return !fd.active() && !nd.active() && !sd.active() && !notices.active();
+    }));
+    CHECK(fdClosed == 0);                       // 回调未触发
+    CHECK(ndClosed == 0);
+    CHECK(client.closedCount == closedBefore);  // OnClosed 未触发
+    CHECK(noticeClosed == 0);
+    CHECK(fd.dialogWindowForTest() == nullptr);
+    CHECK(nd.dialogWindowForTest() == nullptr);
+    CHECK(sd.hwnd() == nullptr);
+    CHECK(notices.hwnd() == nullptr);
+    // 系统销毁后 close()：幂等 no-op、不触发回调
+    fd.close();
+    nd.close();
+    sd.close();
+    notices.close();
+    CHECK(fdClosed == 0);
+    CHECK(ndClosed == 0);
+    CHECK(noticeClosed == 0);
+    pumpAll();
+    CHECK(gdi() == baseline);                   // GDI 回基线
+
+    // 对象可再次 open（新宿主）；正常 close ×2：第一次触发回调、第二次 no-op
+    NumberingHost host2;
+    REQUIRE(host2.hwnd != nullptr);
+    fd.open(host2.hwnd, FontSelection{L"Consolas", 11},
+            [&](bool, const FontSelection&) { ++fdClosed; });
+    REQUIRE(fd.active());
+    nd.open(host2.hwnd, [&](bool, const NumberingParams&) { ++ndClosed; });
+    REQUIRE(nd.active());
+    sd.open(host2.hwnd, false);
+    REQUIRE(sd.active());
+    notices.show(host2.hwnd, MakeTwoButtonSpec(L"复用提示"),
+                 [&](int) { ++noticeClosed; });
+    REQUIRE(notices.active());
+    fd.close();
+    fd.close();
+    nd.close();
+    nd.close();
+    sd.close();
+    sd.close();
+    notices.close();
+    notices.close();
+    CHECK(fdClosed == 1);
+    CHECK(ndClosed == 1);
+    CHECK(client.closedCount == closedBefore + 1);  // OnClosed 恰一次
+    CHECK(noticeClosed == 1);
+    CHECK_FALSE(fd.active());
+    CHECK_FALSE(nd.active());
+    CHECK_FALSE(sd.active());
+    CHECK_FALSE(notices.active());
+}
+
+// ---------------------------------------------------------------------------
+// 累计总审返修补充（决策 A4b/A10/A12；测试用例 TC-M25 / TC-M29 / TC-M30 框架层）：
+// 提示入队与模态结束后 drain、Alt+F4 关闭四类非模态弹窗、DisableOwnedPopups /
+// RestoreOwnedPopups 共用助手（系统文件对话框 A4b 的直测部分；exe 内
+// SystemFileDialogScope 等价路径由 --selftest-search TC-M30 覆盖）。
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// 线程 Alt 键状态守卫（仅本线程键状态表，不注入系统输入流）：Alt+F4 以
+// WM_SYSKEYDOWN 形态到达时真实 Alt 处于按下态，此处对齐该上下文
+struct ScopedAltState {
+    BYTE saved[256]{};
+    ScopedAltState() {
+        GetKeyboardState(saved);
+        BYTE ks[256];
+        for (int i = 0; i < 256; ++i) ks[i] = saved[i];
+        ks[VK_MENU] |= 0x80;
+        SetKeyboardState(ks);
+    }
+    ~ScopedAltState() { SetKeyboardState(saved); }
+    ScopedAltState(const ScopedAltState&) = delete;
+    ScopedAltState& operator=(const ScopedAltState&) = delete;
+};
+
+// 向窗口投递 Alt+F4（WM_SYSKEYDOWN VK_F4，lParam 位 29 = Alt 上下文）
+void SendAltF4(HWND target) {
+    SendMessageW(target, WM_SYSKEYDOWN, VK_F4, static_cast<LPARAM>(1) << 29);
+}
+
+}  // namespace
+
+// TC-M25（决策 A1/A4）：模态期间到达的提示入队、模态结束后显示。
+// (a) 宿主被禁用 → show 入队（queuedCountForTest()==1）；禁用期间 drain 不显示；
+//     启用后 drain 显示并回调；(b) 真实 showModal + onModalEnded → drain 的组装
+//     层接线等价复现；(c) A4：已在显示的提示在模态期间被禁用、模态结束恢复。
+TEST_CASE("DialogHost 提示入队：模态期间不显示、结束后 drain 显示并回调（TC-M25）",
+          "[ui][dialog][m25]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    DialogHost notices;
+    int closedCount = 0;
+    int lastId = 0;
+    const auto onClose = [&](int id) {
+        ++closedCount;
+        lastId = id;
+    };
+    const DialogSpec spec = MakeTwoButtonSpec(L"模态期间到达的提示");
+
+    // —— (a) 手动：宿主禁用 → 入队 → drain 等待 → 启用 → drain 显示 ——
+    EnableWindow(host.hwnd, FALSE);
+    notices.show(host.hwnd, spec, onClose);
+    CHECK(notices.queuedCountForTest() == 1);   // 入队（不丢消息）
+    CHECK_FALSE(notices.active());              // 未显示
+    notices.drain();
+    CHECK_FALSE(notices.active());              // 宿主仍被禁用：drain 不显示
+    CHECK(notices.queuedCountForTest() == 1);
+    EnableWindow(host.hwnd, TRUE);
+    notices.drain();
+    CHECK(notices.active());                    // 启用后 drain 显示
+    CHECK(notices.queuedCountForTest() == 0);
+    CHECK(IsWindowEnabled(host.hwnd));          // 提示不禁用宿主
+    SendMessageW(notices.hwnd(), WM_KEYDOWN, VK_RETURN, 0);
+    CHECK(PumpUntil([&] { return closedCount == 1 && !notices.active(); }));
+    CHECK(lastId == 1);                         // 默认按钮 id 回调
+
+    // —— (b) showModal + onModalEnded → drain（组装层接线等价）——
+    closedCount = 0;
+    bool queuedDuringModal = false;
+    DialogHost modal;
+    modal.onOpened = [&]() {
+        // 模态期间（宿主被 showModal 禁用）到达的提示：入队不显示
+        notices.show(host.hwnd, spec, onClose);
+        queuedDuringModal = notices.queuedCountForTest() == 1 && !notices.active();
+        SendMessageW(modal.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);  // 选「取消」
+    };
+    modal.onModalEnded = [&]() { notices.drain(); };  // 组装层：模态结束 → drain
+    const int result = modal.showModal(host.hwnd, spec);
+    CHECK(result == spec.escId);
+    CHECK(queuedDuringModal);
+    CHECK(IsWindowEnabled(host.hwnd));          // 模态结束宿主恢复
+    CHECK(notices.active());                    // onModalEnded → drain 已显示入队提示
+    CHECK(notices.queuedCountForTest() == 0);
+    CHECK(CountThreadWindowsOfClass(L"QcnoteNoticeWindow") == 1);
+    SendMessageW(notices.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    CHECK(PumpUntil([&] { return closedCount == 1 && !notices.active(); }));
+    CHECK(lastId == spec.escId);
+    modal.onOpened = nullptr;
+    modal.onModalEnded = nullptr;
+
+    // —— (c) A4：已在显示的提示在模态期间被禁用，模态结束恢复 ——
+    notices.show(host.hwnd, spec, onClose);
+    REQUIRE(notices.active());
+    const HWND noticeHwnd = notices.hwnd();
+    REQUIRE(IsWindowEnabled(noticeHwnd));
+    bool disabledDuringModal = false;
+    modal.onOpened = [&]() {
+        disabledDuringModal = !IsWindowEnabled(noticeHwnd);
+        SendMessageW(modal.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    };
+    modal.showModal(host.hwnd, spec);
+    modal.onOpened = nullptr;
+    CHECK(disabledDuringModal);                 // A4：兄弟弹层禁用
+    CHECK(IsWindowEnabled(noticeHwnd));         // 模态结束恢复（窗口仍有效）
+    CHECK(notices.active());                    // 仍在显示（未被销毁）
+    SendMessageW(notices.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    CHECK(PumpUntil([&] { return !notices.active(); }));
+}
+
+// TC-M29（决策 A10）：向非模态弹窗发 Alt+F4（WM_SYSKEYDOWN VK_F4）→ 以 Esc 语义
+// 关闭（active() 假、回调收到取消语义）。四类窗口过程同构：DialogHost 提示框、
+// 查找、字体、编号对话框；对话框窗口自身持有焦点（复选/按钮虚拟焦点）与焦点在
+// 内嵌 EDIT 两种形态——后者由 EDIT 子类化过程显式 close()（EDIT/组合框控件
+// 默认过程不透传 WM_SYSKEYDOWN，不会产生 WM_CLOSE）；前者经窗口过程交
+// DefWindowProc，其 SC_CLOSE 为异步投递 WM_CLOSE 且要求窗口持有焦点。
+TEST_CASE("Alt+F4 关闭非模态弹窗：Esc 语义、回调恰一次（TC-M29）",
+          "[ui][dialog][search][fontdialog][numbering][m29]") {
+    NumberingHost host;
+    REQUIRE(host.hwnd != nullptr);
+    ScopedAltState alt;  // Alt 上下文（线程键状态）
+    const DialogSpec spec = MakeTwoButtonSpec(L"Alt+F4 测试");
+
+    // —— DialogHost 非模态提示框：焦点在提示框自身 ——
+    {
+        DialogHost notices;
+        int closedCount = 0;
+        int lastId = 0;
+        notices.show(host.hwnd, spec, [&](int id) { ++closedCount; lastId = id; });
+        REQUIRE(notices.active());
+        REQUIRE(GetFocus() == notices.hwnd());
+        SendAltF4(notices.hwnd());
+        CHECK(PumpUntil([&] { return closedCount == 1 && !notices.active(); }));
+        CHECK(lastId == spec.escId);
+        CHECK(IsWindowEnabled(host.hwnd));
+    }
+
+    // —— SearchDialog：(i) 焦点在查找框 EDIT；(ii) 焦点在对话框窗口（复选虚拟焦点）——
+    {
+        StubSearchClient client;
+        SearchDialog dlg;
+        dlg.setClient(&client);
+        dlg.open(host.hwnd, false);
+        REQUIRE(dlg.active());
+        REQUIRE(GetFocus() == dlg.findEditForTest());
+        SendAltF4(dlg.findEditForTest());
+        CHECK(PumpUntil([&client, &dlg] { return client.closedCount == 1 && !dlg.active(); }));
+        CHECK(client.closedCount == 1);
+
+        const int closedBefore = client.closedCount;
+        dlg.open(host.hwnd, false);
+        REQUIRE(dlg.active());
+        SetFocus(dlg.hwnd());  // 复选/按钮虚拟焦点：对话框窗口持有键盘焦点
+        REQUIRE(GetFocus() == dlg.hwnd());
+        SendAltF4(dlg.hwnd());
+        CHECK(PumpUntil([&client, &dlg, closedBefore] {
+            return client.closedCount == closedBefore + 1 && !dlg.active();
+        }));
+        CHECK(client.closedCount == closedBefore + 1);  // OnClosed 恰一次（本轮）
+    }
+
+    // —— FontDialog：焦点在对话框窗口 + 焦点在内嵌编辑框 ——
+    {
+        FontDialog dlg;
+        FontRun run;
+        const auto open = [&]() {
+            run = FontRun{};
+            run.sel = FontSelection{L"Consolas", 11};
+            dlg.open(host.hwnd, FontSelection{L"Consolas", 11},
+                     [&run](bool accepted, const FontSelection& sel) {
+                         run.accepted = accepted;
+                         if (accepted) run.sel = sel;
+                         ++run.closedCount;
+                     });
+            REQUIRE(dlg.active());
+        };
+        open();
+        SetFocus(dlg.hwnd());
+        SendAltF4(dlg.hwnd());
+        CHECK(PumpUntil([&run, &dlg] { return run.closedCount == 1 && !dlg.active(); }));
+        CHECK_FALSE(run.accepted);  // 取消不写回
+        CHECK(run.sel == FontSelection{L"Consolas", 11});
+        open();  // run 复位：本轮 closedCount 从 0 计
+        REQUIRE(GetFocus() == dlg.fontEditForTest());
+        SendAltF4(dlg.fontEditForTest());
+        CHECK(PumpUntil([&run, &dlg] { return run.closedCount == 1 && !dlg.active(); }));
+        CHECK_FALSE(run.accepted);  // 取消语义（不写回）
+        CHECK(run.sel == FontSelection{L"Consolas", 11});
+    }
+
+    // —— NumberingDialog：焦点在对话框窗口 + 焦点在内嵌编辑框 ——
+    {
+        NumberingDialog dlg;
+        NumRun run;
+        const auto open = [&]() {
+            run = NumRun{};
+            dlg.open(host.hwnd, [&run](bool accepted, const NumberingParams& params) {
+                run.accepted = accepted;
+                if (accepted) run.params = params;
+                ++run.closedCount;
+            });
+            REQUIRE(dlg.active());
+        };
+        open();
+        SetFocus(dlg.hwnd());
+        SendAltF4(dlg.hwnd());
+        CHECK(PumpUntil([&run, &dlg] { return run.closedCount == 1 && !dlg.active(); }));
+        CHECK_FALSE(run.accepted);
+        open();  // run 复位：本轮 closedCount 从 0 计
+        REQUIRE(GetFocus() == dlg.startEditForTest());
+        SendAltF4(dlg.startEditForTest());
+        CHECK(PumpUntil([&run, &dlg] { return run.closedCount == 1 && !dlg.active(); }));
+        CHECK_FALSE(run.accepted);  // 取消语义（不写回）
+    }
+}
+
+// TC-M30 框架层（决策 A4b）：模态共用助手 DisableOwnedPopups / RestoreOwnedPopups
+// 直测——宿主拥有的可见已启用弹层被禁用并返回（except 排除自身、不可见与
+// WS_EX_NOACTIVATE 弹层排除、非本宿主的弹层不受影响）；Restore 恢复且对已
+// 销毁窗口安全。exe 内 SystemFileDialogScope（三处系统文件对话框 + 文档列表
+// 对话框的等价路径）由 --selftest-search TC-M30 覆盖。
+TEST_CASE("DisableOwnedPopups/RestoreOwnedPopups：仅禁用宿主拥有的可交互弹层（TC-M30）",
+          "[ui][dialog][search][m30]") {
+    NumberingHost host;
+    NumberingHost otherHost;  // 非本宿主：不受影响
+    REQUIRE(host.hwnd != nullptr);
+    REQUIRE(otherHost.hwnd != nullptr);
+    StubSearchClient client;
+    SearchDialog sd;          // 宿主兄弟弹层 1（工具对话框）
+    sd.setClient(&client);
+    sd.open(host.hwnd, false);
+    REQUIRE(sd.active());
+    DialogHost notices;       // 宿主兄弟弹层 2（提示框）
+    notices.show(host.hwnd, MakeTwoButtonSpec(L"兄弟提示"));
+    REQUIRE(notices.active());
+    SearchDialog foreign;     // 另一宿主的弹层：不属本宿主
+    foreign.setClient(&client);
+    foreign.open(otherHost.hwnd, false);
+    REQUIRE(foreign.active());
+    const HWND hidden = CreateWindowExW(0, L"Static", L"", WS_POPUP, 0, 0, 10, 10,
+                                        host.hwnd, nullptr, GetModuleHandleW(nullptr),
+                                        nullptr);  // 宿主拥有但不可见：排除
+    REQUIRE(hidden != nullptr);
+    const HWND noActivate = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                            L"Static", L"", WS_POPUP, -32000, -32000, 10, 10,
+                                            host.hwnd, nullptr, GetModuleHandleW(nullptr),
+                                            nullptr);  // 可见但 WS_EX_NOACTIVATE：排除（离屏，防扰）
+    REQUIRE(noActivate != nullptr);
+    ShowWindow(noActivate, SW_SHOWNOACTIVATE);
+    const HWND probe = CreateWindowExW(0, L"Static", L"", WS_POPUP, -32000, -32000, 10, 10,
+                                       host.hwnd, nullptr, GetModuleHandleW(nullptr),
+                                       nullptr);  // 宿主拥有、可见、已启用、无 NOACTIVATE：禁用（离屏，防扰）
+    REQUIRE(probe != nullptr);
+    ShowWindow(probe, SW_SHOWNOACTIVATE);
+    REQUIRE(IsWindowVisible(probe));
+
+    // except = 提示框自身（模态框枚举时排除本窗口的口径）
+    std::vector<HWND> disabled = DisableOwnedPopups(host.hwnd, notices.hwnd());
+    CHECK(disabled.size() == 2);                       // 查找对话框 + probe
+    CHECK(std::find(disabled.begin(), disabled.end(), sd.hwnd()) != disabled.end());
+    CHECK(std::find(disabled.begin(), disabled.end(), probe) != disabled.end());
+    CHECK_FALSE(IsWindowEnabled(sd.hwnd()));           // 被禁用
+    CHECK_FALSE(IsWindowEnabled(probe));
+    CHECK(IsWindowEnabled(notices.hwnd()));            // except 排除
+    CHECK(IsWindowEnabled(hidden));                    // 不可见：排除
+    CHECK(IsWindowEnabled(noActivate));                // WS_EX_NOACTIVATE 排除
+    CHECK(IsWindowEnabled(foreign.hwnd()));            // 非本宿主
+    CHECK(IsWindowEnabled(host.hwnd));               // 助手不禁用宿主本身
+    CHECK(IsWindowEnabled(otherHost.hwnd));
+
+    // 恢复：被禁用弹层重新启用；已销毁条目安全跳过
+    RestoreOwnedPopups(disabled);
+    CHECK(IsWindowEnabled(sd.hwnd()));
+    CHECK(IsWindowEnabled(probe));
+    disabled.push_back(hidden);  // 即将销毁的窗口句柄
+    DestroyWindow(hidden);
+    RestoreOwnedPopups(disabled);  // 已销毁条目：IsWindow 为假跳过，不崩溃
+    CHECK(IsWindowEnabled(sd.hwnd()));
+    RestoreOwnedPopups({});  // 空列表：空操作
+    DestroyWindow(probe);
+
+    // except = 查找对话框（showModal 口径：枚举于本窗口创建之后，自身排除）
+    disabled = DisableOwnedPopups(host.hwnd, sd.hwnd());
+    CHECK(disabled.size() == 1);
+    CHECK(disabled[0] == notices.hwnd());
+    CHECK_FALSE(IsWindowEnabled(notices.hwnd()));
+    CHECK(IsWindowEnabled(sd.hwnd()));
+    RestoreOwnedPopups(disabled);
+    CHECK(IsWindowEnabled(notices.hwnd()));
+    CHECK(IsWindowEnabled(sd.hwnd()));
+    // 无效 owner：空结果、不崩溃
+    CHECK(DisableOwnedPopups(nullptr, nullptr).empty());
+    CHECK(IsWindowEnabled(sd.hwnd()));
+    // 全部恢复后弹层仍可正常关闭（EnableWindow 往返无副作用）
+    SendMessageW(notices.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    SendMessageW(sd.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    SendMessageW(foreign.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    CHECK(PumpUntil([&] {
+        return !notices.active() && !sd.active() && !foreign.active();
+    }));
+    DestroyWindow(noActivate);
+}
+

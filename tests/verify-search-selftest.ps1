@@ -15,6 +15,7 @@ $ProgressPreference = 'SilentlyContinue'
 # 关闭保留状态/F3 关闭态跳转/缓存失效；多光标：Alt+Click/Ctrl+D/Esc/
 # Ctrl+Shift+L/Ctrl+Alt+方向/多选区复制粘贴分发/IME 提交分发路径/键盘列选/
 # Shift+Alt+I）。结果写入文件后自动退出，脚本读取并输出 PASS/FAIL。
+# 含计时断言（TC-S09），须串行运行，勿与其它脚本/构建并行。
 # =====================================================================
 
 $ErrorActionPreference = 'Stop'
@@ -54,6 +55,11 @@ try {
             foreach ($line in Get-Content $result) { Write-Output $line }
             $last = (Get-Content $result | Select-Object -Last 1)
             if ($last -notmatch 'overall: PASS') { $fail = $true }
+            # 崩溃退出不漏判：结果文件写齐后仍须正常退出（退出码 0）
+            if ($proc.ExitCode -ne 0) {
+                Write-Output ("[FAIL] selftest 异常退出（退出码 {0}）" -f $proc.ExitCode)
+                $fail = $true
+            }
         }
     }
 }

@@ -241,18 +241,18 @@ bool QueryImmersiveDark(HWND hwnd) {
     return SUCCEEDED(hr) && value != FALSE;
 }
 
-void ApplyDarkExplorerThemeClass(HWND hwnd, bool dark) {
-    if (!hwnd) return;
+bool ApplyDarkExplorerThemeClass(HWND hwnd, bool dark) {
+    if (!hwnd) return false;
     // uxtheme 动态解析：exe 与单测目标不新增 uxtheme.lib 链接依赖（与
     // WindowDpi 的 GetDpiForWindow 同模式）；系统必有 uxtheme.dll，失败静默。
     using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
     static const auto fn = reinterpret_cast<SetWindowThemeFn>(
         reinterpret_cast<void*>(::GetProcAddress(
             ::GetModuleHandleW(L"uxtheme.dll"), "SetWindowTheme")));
-    if (!fn) return;
+    if (!fn) return false;
     // dark："DarkMode_Explorer"（Win11 深色滚动条等系统表面）；light：主题子类
     // 置空恢复默认。失败（类不存在等）返回错误码，视觉保持默认，无副作用。
-    fn(hwnd, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+    return SUCCEEDED(fn(hwnd, dark ? L"DarkMode_Explorer" : nullptr, nullptr));
 }
 
 

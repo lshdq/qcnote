@@ -40,7 +40,7 @@ struct SearchParams {
 
 class SearchController {
 public:
-    // 活动文档重绑（null 清空状态；模态保证对话框打开期间不发生切换）
+    // 活动文档重绑（null 清空状态；对话框非模态期间可随标签切换/全部关闭发生重绑）
     void bind(core::Document* doc, HWND sci);
     core::Document* document() const { return doc_; }
     HWND window() const { return sci_; }

@@ -7,7 +7,7 @@ param(
 # qcnote 外部文件改动检测自动化验证（TC-101..108）
 # 驱动 exe 的 --selftest-filewatch 模式（--watch-interval-ms=50 注入短轮询
 # 间隔）：场景临时文件与结果文件均落本脚本任务目录；exe 内阶段机由生产
-# poll tick 计数推进，模态对话框经 onOpened 键盘注入自动应答。结果写入
+# poll tick 计数推进，确认型对话框（仍为模态）经 onOpened 键盘注入自动应答。结果写入
 # 文件后自动退出，脚本读取并输出 PASS/FAIL。
 # 防扰约定：全程 --headless（窗口不显示、离屏停泊——零可见元素、不抢前台
 #   焦点）+ --no-shell-prompt（跳过首启右键菜单提示）+ --userdir 重定向
@@ -69,6 +69,11 @@ try {
             foreach ($line in Get-Content $result) { Write-Output $line }
             $last = (Get-Content $result | Select-Object -Last 1)
             if ($last -notmatch 'overall: PASS') { $fail = $true }
+            # 崩溃退出不漏判：结果文件写齐后仍须正常退出（退出码 0）
+            if ($proc.ExitCode -ne 0) {
+                Write-Output ("[FAIL] selftest 异常退出（退出码 {0}）" -f $proc.ExitCode)
+                $fail = $true
+            }
         }
     }
 }

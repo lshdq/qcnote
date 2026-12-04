@@ -1,9 +1,10 @@
 // 字体对话框实现。窗口骨架（WS_POPUP + CS_SAVEBITS/CS_DROPSHADOW + Win11
-// 圆角 + 模态循环 + 把手拖动 + 边界约束 + DPI/双主题）与 ui/numberingdialog.cpp
-// 同模式（本任务有意复制骨架而非抽取公共基类，见需求「非目标」）；字体/大小
-// 两行为原生 COMBOBOX（CBS_DROPDOWN）：下拉窗口（系统顶层弹出）、输入前缀
-// 定位、点击/滚动、鼠标捕获与指针行为全部由系统接管；对话框仅子类化两内嵌
-// 编辑框处理流转键（Enter/Esc/Tab/收起态 ↑↓）。
+// 圆角 + 把手拖动 + 边界约束 + DPI/双主题）与 ui/numberingdialog.cpp 同模式
+//（本任务有意复制骨架而非抽取公共基类，见需求「非目标」）；字体/大小两行为
+// 原生 COMBOBOX（CBS_DROPDOWN）：下拉窗口（系统顶层弹出）、输入前缀定位、
+// 点击/滚动、鼠标捕获与指针行为全部由系统接管；对话框仅子类化两内嵌编辑框
+// 处理流转键（Enter/Esc/Tab/收起态 ↑↓）。非模态：open() 立即返回、不禁用
+// 宿主，结果经回调交付，生命周期约定见头文件注释。
 #include "ui/fontdialog.h"
 
 #include <windowsx.h>
@@ -155,7 +156,7 @@ bool RegisterFontDialogClass() {
 
 }  // namespace
 
-// 前置声明（定义见窗口过程一节；showModal 安装子类化时使用；ui 命名空间——
+// 前置声明（定义见窗口过程一节；open 安装子类化时使用；ui 命名空间——
 // 与类内 friend 声明同一实体，不能落入匿名 namespace）
 LRESULT CALLBACK FontEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                       UINT_PTR id, DWORD_PTR ref);
@@ -246,23 +247,52 @@ bool ParseFontSize(std::wstring_view text, int& outSizePt, std::wstring& errorTe
 }
 
 // ---------------------------------------------------------------------------
-// 打开 / 模态循环
+// 打开 / 关闭（非模态）
 // ---------------------------------------------------------------------------
 
 FontDialog::~FontDialog() {
-    // 防御兜底（正常路径 showModal 出口已清理；对话框未走完即析构时释放）
-    if (titleFont_) DeleteObject(titleFont_);
-    if (bodyFont_) DeleteObject(bodyFont_);
-    previewFont_.reset(nullptr);
+    // 析构防御：仍 active（宿主尚未销毁即析构）→ 先移除子类化，再静默销毁
+    //（WM_DESTROY 释放资源；不回调——对象正在消亡）
+    if (active_ && hwnd_ && IsWindow(hwnd_)) {
+        if (fontEdit_ && IsWindow(fontEdit_)) {
+            RemoveWindowSubclass(fontEdit_, FontEditSubclassProc, kEditSubclassId);
+        }
+        if (sizeEdit_ && IsWindow(sizeEdit_)) {
+            RemoveWindowSubclass(sizeEdit_, FontEditSubclassProc, kEditSubclassId);
+        }
+        DestroyWindow(hwnd_);
+    }
+    releaseResources();
 }
 
-bool FontDialog::showModal(HWND owner, FontSelection& sel) {
-    if (active_ || !owner || !IsWindow(owner) || !RegisterFontDialogClass()) {
-        return false;
+// 资源唯一释放点：WM_DESTROY（窗口已不存在，内嵌编辑框随组合框销毁，不可
+// 再 RemoveWindowSubclass）与 finish 幂等兜底共用。句柄全部置空
+void FontDialog::releaseResources() {
+    hwnd_ = nullptr;
+    fontCombo_ = sizeCombo_ = nullptr;
+    fontEdit_ = sizeEdit_ = nullptr;
+    if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
+    if (bodyFont_) { DeleteObject(bodyFont_); bodyFont_ = nullptr; }
+    previewFont_.reset(nullptr);
+    active_ = false;
+    owner_ = nullptr;
+}
+
+void FontDialog::open(HWND owner, const FontSelection& prefill,
+                      std::function<void(bool accepted, const FontSelection& sel)> onClosed) {
+    if (!owner || !IsWindow(owner) || !RegisterFontDialogClass()) {
+        return;
+    }
+    if (active_) {
+        // 重复 open：不重建、不覆盖用户输入、不替换回调；置前并聚焦字体框
+        if (hwnd_ && IsWindow(hwnd_)) {
+            SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            setFocusItem(fontdialog_metrics::FocusFontEdit, false);
+        }
+        return;
     }
     active_ = true;
-    done_ = false;
-    result_ = false;
+    onClosed_ = std::move(onClosed);
     dpi_ = WindowDpi(owner);
     hoverItem_ = pressedItem_ = -1;
     focusVisible_ = false;
@@ -271,8 +301,8 @@ bool FontDialog::showModal(HWND owner, FontSelection& sel) {
     enChangeGuard_ = 0;
     families_ = EnumerateFontFamilies();  // 每次打开枚举一次（毫秒级）
     // 预填当前生效字体（防御钳制字号到合法范围）
-    previewFamily_ = sel.family.empty() ? std::wstring(L"Consolas") : sel.family;
-    previewSizePt_ = std::clamp(sel.sizePt, fontdialog_metrics::FontSizeMin,
+    previewFamily_ = prefill.family.empty() ? std::wstring(L"Consolas") : prefill.family;
+    previewSizePt_ = std::clamp(prefill.sizePt, fontdialog_metrics::FontSizeMin,
                                 fontdialog_metrics::FontSizeMax);
 
     titleFont_ = CreateFontW(-Scale(fontdialog_metrics::TitlePixelSize, dpi_), 0,
@@ -295,20 +325,16 @@ bool FontDialog::showModal(HWND owner, FontSelection& sel) {
     pos.y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - height_) / 2;
     const RECT initial = clampDialogRect({pos.x, pos.y, pos.x + width_, pos.y + height_});
 
-    EnableWindow(owner, FALSE);  // 模态：宿主禁用（编辑器/Tab/菜单不可达）
+    // 非模态：不禁用宿主
     owner_ = owner;
     hwnd_ = CreateWindowExW(0, kFontDialogClassName, L"qcnote", WS_POPUP,
                             initial.left, initial.top, width_, height_, owner_, nullptr,
                             GetModuleHandleW(nullptr), nullptr);
     if (!hwnd_) {
-        // 创建失败：回滚宿主使能并释放已建字体（与 showModal 出口一致）
-        EnableWindow(owner, TRUE);
-        if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
-        if (bodyFont_) { DeleteObject(bodyFont_); bodyFont_ = nullptr; }
-        previewFont_.reset(nullptr);
-        owner_ = nullptr;
-        active_ = false;
-        return false;
+        // 创建失败：释放已建字体，回到未打开态
+        releaseResources();
+        onClosed_ = nullptr;
+        return;
     }
     SetWindowLongPtrW(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     DWORD corner = DWMWCP_ROUNDSMALL;
@@ -355,41 +381,46 @@ bool FontDialog::showModal(HWND owner, FontSelection& sel) {
     ShowWindow(hwnd_, SW_SHOW);
     setFocusItem(fontdialog_metrics::FocusFontEdit, false);
     SendMessageW(fontEdit_, EM_SETSEL, 0, -1);  // 全选便于直接重输
+    // 自动化注入：创建/显示/焦点就位后同步触发随即返回。onOpened 内同步
+    // close() 必须安全——其后不再访问 hwnd_ 及任何窗口句柄
     if (onOpened) onOpened();
-
-    MSG msg{};
-    while (!done_) {
-        const BOOL got = GetMessageW(&msg, nullptr, 0, 0);
-        if (got <= 0) {
-            if (got == 0) PostQuitMessage(static_cast<int>(msg.wParam));  // WM_QUIT 透传
-            break;
-        }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    if (fontEdit_) RemoveWindowSubclass(fontEdit_, FontEditSubclassProc, kEditSubclassId);
-    if (sizeEdit_) RemoveWindowSubclass(sizeEdit_, FontEditSubclassProc, kEditSubclassId);
-
-    if (hwnd_ && IsWindow(hwnd_)) {
-        DestroyWindow(hwnd_);
-    }
-    hwnd_ = nullptr;
-    fontCombo_ = sizeCombo_ = nullptr;
-    fontEdit_ = sizeEdit_ = nullptr;
-    if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
-    if (bodyFont_) { DeleteObject(bodyFont_); bodyFont_ = nullptr; }
-    previewFont_.reset(nullptr);
-    EnableWindow(owner_, TRUE);
-    SetActiveWindow(owner_);
-    owner_ = nullptr;
-    active_ = false;
-    if (result_) sel = accepted_;  // 确定：写回（取消不动调用方 sel）
-    return result_;
 }
 
 void FontDialog::close() {
+    finish(false, FontSelection{});  // 取消语义：accepted=false（sel 不写回）
+}
+
+// 用户关闭序列：先取出回调（回调内可能再次 open），结束拖动 → 移除内嵌编辑
+// 框子类化（仍有效）→ DestroyWindow（WM_DESTROY 释放资源）→ 幂等兜底 → 状态
+// 复位 → 激活归还 → 最后触发回调（对象完全回到未打开态后）
+void FontDialog::finish(bool accepted, const FontSelection& sel) {
+    if (!active_) return;
+    const HWND owner = owner_;
+    std::function<void(bool, const FontSelection&)> cb = std::move(onClosed_);
+    onClosed_ = nullptr;
     if (dragging_) endDrag();
-    done_ = true;
+    if (fontEdit_ && IsWindow(fontEdit_)) {
+        RemoveWindowSubclass(fontEdit_, FontEditSubclassProc, kEditSubclassId);
+    }
+    if (sizeEdit_ && IsWindow(sizeEdit_)) {
+        RemoveWindowSubclass(sizeEdit_, FontEditSubclassProc, kEditSubclassId);
+    }
+    if (hwnd_ && IsWindow(hwnd_)) {
+        DestroyWindow(hwnd_);
+    }
+    releaseResources();  // 幂等兜底：active_=false、owner_=nullptr、句柄置空
+    if (owner && IsWindow(owner)) SetActiveWindow(owner);
+    if (cb) cb(accepted, sel);
+}
+
+void FontDialog::onThemeChanged() {
+    if (!active_ || !hwnd_ || !IsWindow(hwnd_)) return;
+    SetImmersiveDark(hwnd_, IsDarkTheme());
+    collapseDropdowns();  // 系统下拉列表窗口的主题在展开时套用，先收起避免浅色残留
+    ApplyComboTheme(fontCombo_, IsDarkTheme());
+    ApplyComboTheme(sizeCombo_, IsDarkTheme());
+    RedrawWindow(hwnd_, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 void FontDialog::endDrag() {
@@ -556,7 +587,8 @@ void FontDialog::rebuildPreviewFont() {
 
 void FontDialog::accept() {
     // 校验顺序：字体 → 大小（与「焦点回首个非法框」口径一致）；文本取组合框
-    //（GetWindowText 等价于内嵌编辑框文本）
+    //（GetWindowText 等价于内嵌编辑框文本）。校验通过 → finish(true) 销毁窗口
+    // 并回调；非法 → 状态行错误、不关闭
     const std::wstring famText = WindowTextContent(fontCombo_);
     const std::optional<std::wstring> canonical = CanonicalFontFamily(famText);
     if (!canonical) {
@@ -579,8 +611,7 @@ void FontDialog::accept() {
     }
     accepted_.family = *canonical;  // 提交采用枚举拼写
     accepted_.sizePt = size;
-    result_ = true;
-    close();
+    finish(true, accepted_);  // 确定：销毁窗口 → onClosed(true, accepted_)
 }
 
 void FontDialog::activateButton(int idx) {
@@ -589,7 +620,7 @@ void FontDialog::activateButton(int idx) {
     if (idx == m::ButtonOk) {
         accept();
     } else {
-        close();  // 取消：result_ 保持 false（sel 不写回）
+        close();  // 取消：onClosed(false, …)，设置不写回
     }
 }
 
@@ -643,6 +674,19 @@ LRESULT CALLBACK FontEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         // 其余控制字符透传（编辑框忽略，不影响文本）
     } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         auto* self = reinterpret_cast<FontDialog*>(ref);
+        if (msg == WM_SYSKEYDOWN && wp == VK_F4) {
+            // Alt+F4：Esc 语义关闭（决策 A10）。内嵌编辑框位于组合框内，组合框
+            // 控件默认过程不把该键透传到 DefWindowProc（实测不产生 WM_CLOSE），须
+            // 显式处理；展开中的下拉先收起（同 Esc 路径），再同步销毁窗口
+            if (self) {
+                const HWND combo = hwnd == self->fontEdit_ ? self->fontCombo_ : self->sizeCombo_;
+                if (combo && SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0)) {
+                    SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
+                }
+                self->close();  // 同步销毁窗口：其后不再访问 self
+            }
+            return 1;
+        }
         if (self) {
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const HWND combo = hwnd == self->fontEdit_ ? self->fontCombo_ : self->sizeCombo_;
@@ -856,7 +900,7 @@ LRESULT FontDialog::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CAPTURECHANGED:
-        // 捕获被系统剥夺（按钮按下/标题拖动中模态切走）：收口按钮/拖动状态即可；
+        // 捕获被系统剥夺（按钮按下/标题拖动中切走）：收口按钮/拖动状态即可；
         // 下拉的鼠标捕获归系统下拉列表窗口（不经对话框），收起由系统自行处理
         if (dragging_) dragging_ = false;
         if (pressedItem_ >= 2) pressedItem_ = -1;
@@ -864,12 +908,19 @@ LRESULT FontDialog::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
         const UINT vk = static_cast<UINT>(wp);
+        if (msg == WM_SYSKEYDOWN && vk == VK_F4) {
+            // Alt+F4（窗口自身持焦点时经此分支）：交 DefWindowProc → SC_CLOSE 异步
+            // 投递 WM_CLOSE → Esc 语义（决策 A10）。焦点在内嵌编辑框时不经过此
+            // 分支——EDIT 子类化过程显式 close()（组合框控件默认过程不透传该键，
+            // 见 FontEditSubclassProc）
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         if (vk == VK_ESCAPE) {
             collapseDropdowns();  // 防御（按钮焦点时下拉应已被系统收起）
-            close();
+            close();  // 同步销毁窗口：其后不再访问 this
         } else if (vk == VK_RETURN) {
-            if (focusItem_ >= m::FocusOk) activateButton(focusItem_ - m::FocusOk);
+            if (focusItem_ >= m::FocusOk) activateButton(focusItem_ - m::FocusOk);  // 可能同步关闭
             else accept();  // 防御路径（键盘焦点正常在内嵌编辑框子类化内拦截）
         } else if (vk == VK_SPACE) {
             if (focusItem_ >= m::FocusOk) activateButton(focusItem_ - m::FocusOk);
@@ -882,7 +933,7 @@ LRESULT FontDialog::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GETDLGCODE:
         return DLGC_WANTALLKEYS;
     case WM_CLOSE:
-        close();  // Alt+F4/系统关闭：Esc 语义
+        close();  // Alt+F4/系统关闭：Esc 语义（同步销毁，其后不再访问 this）
         return 0;
     case WM_ACTIVATEAPP:
         if (wp == 0) {
@@ -893,7 +944,10 @@ LRESULT FontDialog::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_DESTROY:
-        done_ = true;  // 窗口销毁：无条件结束模态循环（防御）
+        // 自身 close 发起或宿主退出（系统先销毁 owned 窗口；内嵌编辑框已随之
+        // 销毁，不可再 RemoveWindowSubclass）：静默释放资源，不回调、不 SetFocus
+        releaseResources();
+        onClosed_ = nullptr;
         return 0;
     default:
         if (msg >= WM_APP && msg <= WM_APP + 9) return 0;  // 测试通道兼容

@@ -720,3 +720,196 @@ TEST_CASE("编号：边界与溢出钳制（DEC-007）", "[numbering][limit]") {
         REQUIRE(v[2] == "1000000000000000000");  // 再加越界 → 钳制保持 10^18
     }
 }
+
+// ===========================================================================
+// 选区同文高亮（需求-选区相同文本高亮；TC-S01/S02/S03 框架部分）
+// 口径（决策 U1/A2/A3）：不区分大小写；完整 ASCII 单词（[A-Za-z0-9_] 且前后
+// 非词字符或位于文本首尾）→ 整词匹配，否则（部分单词/符号/空格/汉字）子串；
+// 非法范围、空选区、纯空白选区、>200 字节选区 → skipped。
+// ===========================================================================
+
+namespace {
+
+// TC-S01 主内容（字节偏移锚点，总长 76 字节）：
+//   count[0,5) ' '5 Count[6,11) ' '11 COUNT[12,17) ' '17 counter[18,25) ' '25
+//   ount[26,30) ' '30 foo.bar[31,38) ' '38 a[39,40) ' '40 b[41,42) ' '42
+//   中文[43,49) ' '49 中文字符[50,62) ' '62 abc中文[63,72) ' '72 _x1[73,76)
+const std::string& selContent() {
+    static const std::string text =
+        "count Count COUNT counter ount foo.bar a b 中文 中文字符 abc中文 _x1";
+    return text;
+}
+
+}  // namespace
+
+TEST_CASE("TC-S01 选区同文：整词/子串/大小写/汉字口径", "[core][search][selection]") {
+    const std::string& text = selContent();
+    // 偏移锚点防御：内容变化时先炸这里，避免后续区间断言失真
+    REQUIRE(text.size() == 76);
+    REQUIRE(text.find("count") == 0);
+    REQUIRE(text.find("Count") == 6);
+    REQUIRE(text.find("counter") == 18);
+    REQUIRE(text.find("ount", 25) == 26);  // 跳过 count/counter 内出现，独立 ount 起于 26
+    REQUIRE(text.find("foo.bar") == 31);
+    REQUIRE(text.find("中文") == 43);
+    REQUIRE(text.find("中文字符") == 50);
+    REQUIRE(text.find("abc中文") == 63);
+    REQUIRE(text.find("_x1") == 73);
+
+    SECTION("独立单词 count：仅整词 3 处（大小写不敏感；counter 内/ount 不命中）") {
+        // counter 内的 count 前后均为词字符 → 非整词边界；ount 不含 count 子串
+        const SelectionOccurrenceResult r = selectionOccurrences(text, 0, 5);
+        REQUIRE_FALSE(r.skipped);
+        REQUIRE_FALSE(r.overflowed);
+        REQUIRE(fmt(r.matches) == "[0,5) [6,11) [12,17)");
+        REQUIRE(r.matches.front().start == 0);  // 含选区本身
+    }
+    SECTION("部分单词 ount：全部子串 5 处（含 count/Count/COUNT/counter 内）") {
+        const SelectionOccurrenceResult r = selectionOccurrences(text, 1, 5);
+        REQUIRE_FALSE(r.skipped);
+        REQUIRE(fmt(r.matches) == "[1,5) [7,11) [13,17) [19,23) [26,30)");
+    }
+    SECTION("Count 与 count 同结果：不区分大小写") {
+        const SelectionOccurrenceResult r = selectionOccurrences(text, 6, 11);
+        REQUIRE(fmt(r.matches) == "[0,5) [6,11) [12,17)");
+    }
+    SECTION("foo.bar：含符号 → 子串（字面点号，不当下画通配）") {
+        const SelectionOccurrenceResult r = selectionOccurrences(text, 31, 38);
+        REQUIRE_FALSE(r.skipped);
+        REQUIRE(fmt(r.matches) == "[31,38)");
+    }
+    SECTION("a b：含空格 → 子串") {
+        const SelectionOccurrenceResult r = selectionOccurrences(text, 39, 42);
+        REQUIRE(fmt(r.matches) == "[39,42)");
+    }
+    SECTION("中文：子串口径，含「中文字符」「abc中文」内的出现（3 处）") {
+        const SelectionOccurrenceResult r = selectionOccurrences(text, 43, 49);
+        REQUIRE_FALSE(r.skipped);
+        REQUIRE(fmt(r.matches) == "[43,49) [50,56) [66,72)");
+    }
+    SECTION("abc中文：中英混合 → 子串") {
+        const SelectionOccurrenceResult r = selectionOccurrences(text, 63, 72);
+        REQUIRE(fmt(r.matches) == "[63,72)");
+    }
+    SECTION("文本首尾单词：BOF/EOF 边界也算整词") {
+        const std::string edge = "word abc word";  // word[0,4) abc[5,8) word[9,13)
+        // BOF 选区：前无字节
+        const SelectionOccurrenceResult head = selectionOccurrences(edge, 0, 4);
+        REQUIRE(fmt(head.matches) == "[0,4) [9,13)");
+        // EOF 选区：后无字节
+        const SelectionOccurrenceResult tail = selectionOccurrences(edge, 9, 13);
+        REQUIRE(fmt(tail.matches) == "[0,4) [9,13)");
+    }
+    SECTION("数字为词字符：整词选区在 x1_ 相邻处不命中") {
+        // x1[0,2) _[2] x1[3,5) ' '[5] x1[6,8)：选文末独立 x1（前后非词字符）→
+        // 整词。数字 1 是词字符：[0,2) 后随 _（词字符）无边界、[3,5) 前邻 _
+        // 无边界 → 均不整词命中；仅 [6,8)。若数字被误判为非词字符，选区将
+        // 降级子串而命中 3 处——防回归锚点
+        const std::string us = "x1_x1 x1";
+        const SelectionOccurrenceResult r = selectionOccurrences(us, 6, 8);
+        REQUIRE_FALSE(r.skipped);
+        REQUIRE(fmt(r.matches) == "[6,8)");
+    }
+    SECTION("下划线为词字符：_x1 完整单词按整词（a_x1 内不命中）") {
+        // a(0) _x1[1,4) ' '(4) _x1[5,8)：选 [5,8) 独立 _x1 → 整词；若 _ 不算
+        // 词字符将退化为子串而误中 a_x1 内的 [1,4)——防回归锚点
+        const std::string us = "a_x1 _x1";
+        const SelectionOccurrenceResult r = selectionOccurrences(us, 5, 8);
+        REQUIRE_FALSE(r.skipped);
+        REQUIRE(fmt(r.matches) == "[5,8)");
+    }
+    SECTION("选区为词字符但前邻词字符：降级子串（_x1 场景）") {
+        // a_x1 _x1：选 [1,4) 的 _x1，前一字节 a 为词字符 → 非完整单词 → 子串
+        const std::string us = "a_x1 _x1";
+        const SelectionOccurrenceResult r = selectionOccurrences(us, 1, 4);
+        REQUIRE_FALSE(r.skipped);
+        REQUIRE(fmt(r.matches) == "[1,4) [5,8)");
+    }
+    SECTION("选区前后为词字符：即使出现自身存在也降级子串") {
+        // "count" 里选 "coun"：前 BOF、后 't' 词字符 → 子串 → count/Count/COUNT/
+        // counter 内 4 处（不含 ount）
+        const SelectionOccurrenceResult r = selectionOccurrences(selContent(), 0, 4);
+        REQUIRE(fmt(r.matches) == "[0,4) [6,10) [12,16) [18,22)");
+    }
+    SECTION("非 ASCII 大小写对按字节精确（决策 A5）：选 Ä 仅命中 Ä，不命中 ä") {
+        // "Ä ä Ä"：Ä=U+00C4(C3 84)、ä=U+00E4(C3 A4)。选区含非 ASCII 字节 →
+        // 非 ASCII 词字符 → 子串口径；字节级扫描仅折叠 ASCII（决策 A5），
+        // 选 Ä 命中两处 Ä、不含 ä；选 ä 仅一处。若误折叠非 ASCII 大小写对
+        //（如查找对话框 PCRE2_CASELESS 口径），选 Ä 将命中 3 处——防回归锚点
+        const std::string um = "\xC3\x84 \xC3\xA4 \xC3\x84";  // Ä[0,2) ' ' ä[3,5) ' ' Ä[6,8)
+        REQUIRE(um.size() == 8);
+        const SelectionOccurrenceResult up = selectionOccurrences(um, 0, 2);
+        REQUIRE_FALSE(up.skipped);
+        REQUIRE_FALSE(up.overflowed);
+        REQUIRE(fmt(up.matches) == "[0,2) [6,8)");
+        const SelectionOccurrenceResult low = selectionOccurrences(um, 3, 5);
+        REQUIRE_FALSE(low.skipped);
+        REQUIRE(fmt(low.matches) == "[3,5)");
+    }
+}
+
+TEST_CASE("TC-S01/S03 选区同文：skipped 防护（空白/非法范围/过长）", "[core][search][selection]") {
+    const std::string& text = selContent();
+    SECTION("纯空白选区：空格/制表/CR/LF/FF/VT 全部跳过") {
+        REQUIRE(selectionOccurrences(text, 5, 6).skipped);          // 单个空格
+        const std::string mixed = "a\n\t \f\vb";
+        REQUIRE(selectionOccurrences(mixed, 1, 6).skipped);         // \n\t \f\v
+        REQUIRE(selectionOccurrences("a\r\nb", 1, 3).skipped);      // \r\n
+        REQUIRE(selectionOccurrences("a\tb", 1, 2).skipped);        // \t
+        const auto blank = selectionOccurrences(text, 5, 6);
+        REQUIRE(blank.skipped);
+        REQUIRE(blank.matches.empty());
+    }
+    SECTION("空选区 / 反向选区：selStart >= selEnd 跳过") {
+        REQUIRE(selectionOccurrences(text, 5, 5).skipped);  // 光标无选区
+        REQUIRE(selectionOccurrences(text, 8, 3).skipped);  // 反向（归一前）
+    }
+    SECTION("非法范围：负起点 / 终点越界") {
+        REQUIRE(selectionOccurrences(text, -1, 5).skipped);
+        REQUIRE(selectionOccurrences(text, 0, static_cast<int>(text.size()) + 1).skipped);
+    }
+    SECTION("选区长度阈值：200 字节正常、201 字节跳过（A3）") {
+        const std::string a200(200, 'a');
+        const SelectionOccurrenceResult ok = selectionOccurrences(a200, 0, 200);
+        REQUIRE_FALSE(ok.skipped);
+        REQUIRE(fmt(ok.matches) == "[0,200)");  // 后 200 个 a 相邻词字符 → 子串仅自身？
+        // 注：200 个连续 a 中长 200 的出现只有 [0,200) 自身
+        const std::string a201(201, 'a');
+        const SelectionOccurrenceResult skip = selectionOccurrences(a201, 0, 201);
+        REQUIRE(skip.skipped);
+        REQUIRE(skip.matches.empty());
+        // 自定义阈值参数生效
+        REQUIRE(selectionOccurrences(a200, 0, 200, 100).skipped);
+    }
+}
+
+TEST_CASE("TC-S02 选区同文：>10000 处出现溢出截断", "[core][search][selection][cap]") {
+    SECTION("10001 处：overflowed 真、matches 截断为 kMaxMatches") {
+        const std::string big(10001, 'a');
+        // 选首字符 a：后邻为词字符 → 子串 → 全部 10001 处出现
+        const SelectionOccurrenceResult r = selectionOccurrences(big, 0, 1);
+        REQUIRE(r.overflowed);
+        REQUIRE_FALSE(r.skipped);
+        REQUIRE(r.matches.size() == static_cast<std::size_t>(kMaxMatches));
+        REQUIRE(r.matches.size() == 10000);
+        REQUIRE(r.matches.front().start == 0);
+        REQUIRE(r.matches.back().start == 9999);
+    }
+    SECTION("恰好 10000 处：不误报溢出") {
+        const std::string exact(kMaxMatches, 'a');
+        const SelectionOccurrenceResult r = selectionOccurrences(exact, 0, 1);
+        REQUIRE_FALSE(r.overflowed);
+        REQUIRE(r.matches.size() == 10000);
+    }
+    SECTION("整词选区同样受上限保护：a a a ... 空格分隔") {
+        // "a " 重复 10001 次（词字符 a 前后均非词字符 → 整词）
+        std::string spaced;
+        spaced.reserve(20002);
+        for (int i = 0; i < 10001; ++i)
+            spaced += "a ";
+        const SelectionOccurrenceResult r = selectionOccurrences(spaced, 0, 1);
+        REQUIRE(r.overflowed);
+        REQUIRE(r.matches.size() == 10000);
+    }
+}
+

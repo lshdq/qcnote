@@ -321,9 +321,11 @@ bool MenuHost::openRoot(POINT anchor) {
     const int h = layout.height;
     int x = anchor.x;
     int y = anchor.y;
-    if (x + w > work.right) x = std::max(work.left, work.right - w);  // 右溢出左移
-    if (y + h > work.bottom) y = anchor.y - h;  // 下方放不下：翻转到锚点上方
-    if (y < work.top) y = work.top;
+    if (!unclamped_) {  // headless 离屏形态跳过钳制（见 setUnclampedForTest）
+        if (x + w > work.right) x = std::max(work.left, work.right - w);  // 右溢出左移
+        if (y + h > work.bottom) y = anchor.y - h;  // 下方放不下：翻转到锚点上方
+        if (y < work.top) y = work.top;
+    }
 
     HWND hwnd = createLevelWindow({x, y, x + w, y + h});
     if (!hwnd) return false;
@@ -354,11 +356,13 @@ void MenuHost::openSubmenu(int parentLevelIdx, int itemIdx) {
     const int w = layout.width;
     const int h = layout.height;
     int x = parent.screenRect.right;
-    if (x + w > work.right) x = parent.screenRect.left - w;
-    if (x < work.left) x = work.left;
     int y = parent.screenRect.top + row.top;
-    if (y + h > work.bottom) y = work.bottom - h;
-    if (y < work.top) y = work.top;
+    if (!unclamped_) {  // headless 离屏形态跳过钳制（见 setUnclampedForTest）
+        if (x + w > work.right) x = parent.screenRect.left - w;
+        if (x < work.left) x = work.left;
+        if (y + h > work.bottom) y = work.bottom - h;
+        if (y < work.top) y = work.top;
+    }
 
     HWND hwnd = createLevelWindow({x, y, x + w, y + h});
     if (!hwnd) return;

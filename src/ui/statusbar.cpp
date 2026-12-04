@@ -1,7 +1,8 @@
 // 状态栏实现。段布局计算（数据变化时 update 急切重排以供差分失效；尺寸/DPI
 // 变化置脏由绘制/tooltip 命中时惰性重排），绘制与 tooltip 命中共用同一布局；
-// 路径段超宽经 StatusElidePathHead 头部省略（保留文件名与尾部目录，需求-路径
-// 显示与提示定位优化），绘制端 DT_END_ELLIPSIS 仅作安全网。
+// 路径段为左组唯一成员，吃右组之外的剩余宽度且无上限，与右组之间至少
+// GroupGap 空白（需求-状态栏路径居左布局）；超宽经 StatusElidePathHead 头部
+// 省略（保留文件名与尾部目录），绘制端 DT_END_ELLIPSIS 仅作安全网。
 #include "statusbar.h"
 
 #include <algorithm>
@@ -223,18 +224,16 @@ void StatusBar::measureAndLayout(const RECT& clientRect) const {
         }
     };
 
-    // 左组（行/列→总字符）从左排起；右组（语言→编码→换行→路径）从右排起
-    //（语言最先入组 = 最靠右段，VS Code 同位）；路径段（组内最后元素 = 右组
-    // 最左段）上限 = min(PathMaxWidth, 可用宽 − 其余各段自然宽与间距)（需求-
-    // 路径显示与提示定位优化，决策 A1：路径吃剩余空间、不挤压任何其他段），
-    // 超宽经 StatusElidePathHead 头部省略。
+    // 右组自右向左入组：语言→编码→换行→共→光标→已选→行列（屏幕左→右为
+    // 行列｜已选｜光标｜共｜换行｜编码｜语言）；左组只有路径段，从左排起吃剩余
+    // 宽度（需求-状态栏路径居左布局）。
     HDC dc = GetDC(hwnd_);
     if (!dc) return;
     const HGDIOBJ oldFont = SelectObject(dc, font_);
 
     struct Item { SegId id; std::wstring text; int width; };
-    std::vector<Item> left, right;
-    const auto addItem = [&](SegId id, std::vector<Item>& group) {
+    std::vector<Item> right;
+    const auto addItem = [&](SegId id) {
         std::wstring t = textOf(id);
         if (t.empty()) return;
         SIZE sz{};
@@ -242,81 +241,66 @@ void StatusBar::measureAndLayout(const RECT& clientRect) const {
         if (GetTextExtentPoint32W(dc, t.c_str(), static_cast<int>(t.size()), &sz)) {
             w = sz.cx;
         }
-        group.push_back({id, std::move(t), w});
+        right.push_back({id, std::move(t), w});
     };
-    addItem(SegId::LineCol, left);
-    addItem(SegId::Selection, left);
-    addItem(SegId::CursorCount, left);
-    addItem(SegId::Total, left);
-    addItem(SegId::Language, right);
-    addItem(SegId::Encoding, right);
-    addItem(SegId::LineEnd, right);
-    addItem(SegId::Path, right);
+    // 入组顺序 = 自右向左的布置顺序（需求-状态栏路径居左布局，决策 A1：
+    // 右组左→右为 行列｜已选｜光标｜共｜换行｜编码｜语言，语言最先入组 =
+    // 贴右边距段，VS Code 同位）
+    addItem(SegId::Language);
+    addItem(SegId::Encoding);
+    addItem(SegId::LineEnd);
+    addItem(SegId::Total);
+    addItem(SegId::CursorCount);
+    addItem(SegId::Selection);
+    addItem(SegId::LineCol);
 
     const int margin = Scale(statusbar_metrics::MarginH, dpi);
     const int spacing = Scale(statusbar_metrics::Spacing, dpi);
-    const int availW = clientRect.right - clientRect.left - 2 * margin;
+    const int groupGap = Scale(statusbar_metrics::GroupGap, dpi);
     const int barTop = clientRect.bottom - Scale(statusbar_metrics::Height, dpi);
 
-    // othersTotal = 除路径外所有可见段自然宽之和 + spacing × (可见段数 − 1)
-    //（决策 A1：路径吃剩余空间，其余段按自然宽足额保留。路径被省略为空的
-    // 极端窄窗口下仍按含路径计一份间距——差异只在临界宽度，防御口径从简）
-    const bool hasPath = !right.empty() && right.back().id == SegId::Path;
-    int othersTotal = 0;
-    int otherCount = 0;
-    for (const Item& it : left) {
-        othersTotal += it.width;
-        ++otherCount;
-    }
-    for (const Item& it : right) {
-        if (it.id == SegId::Path) continue;
-        othersTotal += it.width;
-        ++otherCount;
-    }
-    othersTotal += spacing * std::max(0, otherCount + (hasPath ? 1 : 0) - 1);
-    const int pathMax = std::min(Scale(statusbar_metrics::PathMaxWidth, dpi),
-                                 std::max(0, availW - othersTotal));
-
-    // 右组从右往左布置（基线段序：语言→编码→换行→路径，路径 = 组内最左段）。
-    // 路径段宽夹取到 pathMax，显示文本经 StatusElidePathHead 头部省略，段宽
-    // 贴合省略后的显示文本（矩形与可见文字一致，tooltip 命中区同步）；省略
-    // 结果为空（上限耗尽/省略号放不下）→ 该段不布置、不推进 xRight（与空
-    // 文本段不入组的既有语义一致）
     const auto measure = [&dc](const std::wstring& s) -> int {
         SIZE sz{};
         return GetTextExtentPoint32W(dc, s.c_str(), static_cast<int>(s.size()), &sz)
                    ? static_cast<int>(sz.cx)
                    : 0;
     };
+
+    // 右组自右向左布置：各段永远按自然宽完整显示、不被路径挤压（需求-状态
+    // 栏路径居左布局）；rightLeft = 组内最左段（行列）左缘，无可见段时保持
+    // 右边距起点（供路径可用宽计算）
     int xRight = clientRect.right - margin;
-    for (size_t i = 0; i < right.size(); ++i) {
-        Item& it = right[i];
-        std::wstring text = it.text;
-        int w = it.width;
-        if (it.id == SegId::Path) {
-            const int w0 = std::min(w, pathMax);
-            text = StatusElidePathHead(it.text, w0, measure);
-            if (text.empty()) continue;
-            w = measure(text);
-        }
-        const int leftEdge = xRight - w;
+    int rightLeft = xRight;
+    for (Item& it : right) {
+        const int leftEdge = xRight - it.width;
         StatusSegment& seg = segments_[static_cast<size_t>(it.id)];
-        seg.text = text;
+        seg.text = it.text;
         seg.bounds = {leftEdge, barTop, xRight, clientRect.bottom};
         seg.visible = true;
+        rightLeft = leftEdge;
         xRight = leftEdge - spacing;
     }
 
-    // 左组从左往右（超出时文本绘制阶段省略截断）
-    int xLeft = clientRect.left + margin;
-    const int leftStop = std::max(xLeft, xRight);  // 不与右组重叠
-    for (const Item& it : left) {
-        StatusSegment& seg = segments_[static_cast<size_t>(it.id)];
-        int w = std::min(it.width, std::max(0, leftStop - xLeft));
-        seg.text = it.text;
-        seg.bounds = {xLeft, barTop, xLeft + w, clientRect.bottom};
-        seg.visible = true;
-        xLeft += w + spacing;
+    // 路径段（左组唯一成员）：完整路径吃右组之外的剩余宽度且无上限（需求-
+    // 状态栏路径居左布局：删除 PathMaxWidth 上限），与右组之间至少 GroupGap
+    // 空白（决策 A2）。可用宽 = 右组最左段左缘 − GroupGap − 左边距起点；超宽
+    // 经 StatusElidePathHead 头部省略（保留文件名与尾部目录），段矩形贴合
+    // 省略后的显示文本（决策 A3，tooltip 命中区精确、差分重绘区域最小）；
+    // 「...\<完整文件名>」兜底仍超宽的极端窄窗下夹取到可用宽，由绘制端
+    // DT_END_ELLIPSIS 安全网截断——不变式：路径段永不侵入组间空白与右组。
+    // 省略结果为空（可用宽耗尽/省略号放不下/无路径）→ 该段不布置（左侧空）
+    if (!data_.path.empty()) {
+        const int pathLeft = clientRect.left + margin;
+        const int pathAvail = rightLeft - groupGap - pathLeft;
+        const std::wstring text = StatusElidePathHead(data_.path, pathAvail, measure);
+        if (!text.empty()) {
+            int w = measure(text);
+            if (w > pathAvail) w = std::max(0, pathAvail);
+            StatusSegment& seg = segments_[static_cast<size_t>(SegId::Path)];
+            seg.text = text;
+            seg.bounds = {pathLeft, barTop, pathLeft + w, clientRect.bottom};
+            seg.visible = true;
+        }
     }
 
     SelectObject(dc, oldFont);

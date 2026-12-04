@@ -1,7 +1,9 @@
 // 基础对话框实现。窗口：WS_POPUP（owner 弹层）+ CS_SAVEBITS + CS_DROPSHADOW，
 // Win11 圆角 DWMWCP_ROUNDSMALL（Win10 直角兜底，同 MenuHost）。按钮/把手为
 // 自绘（非子窗口控件）：命中与绘制共用 buildLayout 几何。
-#include "dialog.h"
+// 模态框与提示框共用本窗口过程，窗口类分别为 QcnoteDialogWindow /
+// QcnoteNoticeWindow（A5），生命周期约定见头文件注释。
+#include "ui/dialog.h"
 
 #include <windowsx.h>
 
@@ -9,12 +11,13 @@
 
 #include <algorithm>
 
-#include "theme.h"
+#include "ui/theme.h"
 
 namespace ui {
 
 namespace {
 constexpr wchar_t kDialogClassName[] = L"QcnoteDialogWindow";
+constexpr wchar_t kNoticeClassName[] = L"QcnoteNoticeWindow";
 constexpr int kMinMessageLines = 1;
 }  // namespace
 
@@ -30,7 +33,15 @@ int ComputeDialogHeight(int lineCount, UINT dpi) {
            Scale(dialog_metrics::ButtonsToBottom, dpi) + 2;
 }
 
-DialogHost::~DialogHost() = default;
+DialogHost::~DialogHost() {
+    // 析构防御：仍 active（宿主尚未销毁即析构）→ 静默销毁（WM_DESTROY 释放
+    // 资源，不触发回调——对象正在消亡，回调不再有意义）
+    if (active_ && hwnd_ && IsWindow(hwnd_)) {
+        selfDestroy_ = true;
+        DestroyWindow(hwnd_);
+    }
+    releaseResources();
+}
 
 namespace {
 bool RegisterDialogWindowClass() {
@@ -48,16 +59,33 @@ bool RegisterDialogWindowClass() {
     registered = RegisterClassExW(&wc) != 0;
     return registered;
 }
+
+// 提示框独立窗口类（A5）：样式/窗口过程与模态框相同，仅类名不同——自测与
+// e2e 以「同窗口类计数」区分模态确认框与非模态提示
+bool RegisterNoticeWindowClass() {
+    static bool registered = false;
+    if (registered) return true;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_SAVEBITS | CS_DROPSHADOW;
+    wc.lpfnWndProc = &DialogHost::DialogWndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = kNoticeClassName;
+    registered = RegisterClassExW(&wc) != 0;
+    return registered;
+}
 }  // namespace
 
-int DialogHost::showModal(HWND owner, const DialogSpec& spec) {
-    if (active_ || !owner || !IsWindow(owner) || spec.buttons.empty()) {
-        return spec.escId;
-    }
-    if (!RegisterDialogWindowClass()) return spec.escId;
+// ---------------------------------------------------------------------------
+// 公共创建序列（模态与提示共用）：状态初始化 → 布局 → 定位 → 创建窗口 → DWM
+// 表面 → 显示。失败回滚到未打开态（调用方按需恢复宿主使能）。
+// ---------------------------------------------------------------------------
 
+bool DialogHost::createDialog(HWND owner, const DialogSpec& spec, const wchar_t* className) {
     active_ = true;
-    done_ = false;
+    exitReason_ = ExitReason::None;
     result_ = spec.escId;
     spec_ = spec;
     owner_ = owner;
@@ -88,20 +116,14 @@ int DialogHost::showModal(HWND owner, const DialogSpec& spec) {
     }
     const RECT initial = clampDialogRect({pos.x, pos.y, pos.x + width, pos.y + height});
 
-    // 模态：禁用宿主（其子窗口输入一并失效）→ 创建并激活弹层
-    EnableWindow(owner_, FALSE);
-    hwnd_ = CreateWindowExW(0, kDialogClassName, L"qcnote",
+    hwnd_ = CreateWindowExW(0, className, L"qcnote",
                             WS_POPUP, initial.left, initial.top,
                             initial.right - initial.left, initial.bottom - initial.top,
                             owner_, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!hwnd_) {
-        // 创建失败：回滚宿主使能并释放 buildLayout 已建的字体（与正常关闭路径一致）
-        EnableWindow(owner_, TRUE);
-        if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
-        if (messageFont_) { DeleteObject(messageFont_); messageFont_ = nullptr; }
-        owner_ = nullptr;
-        active_ = false;
-        return spec_.escId;
+        // 创建失败：释放 buildLayout 已建的字体并回到未打开态
+        releaseResources();
+        return false;
     }
     SetWindowLongPtrW(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     DWORD corner = DWMWCP_ROUNDSMALL;
@@ -109,30 +131,197 @@ int DialogHost::showModal(HWND owner, const DialogSpec& spec) {
     SetImmersiveDark(hwnd_, IsDarkTheme());  // E5：深色主题下弹出层 DWM 表面随动
     ShowWindow(hwnd_, SW_SHOW);
     SetFocus(hwnd_);
-    if (onOpened) onOpened();
+    return true;
+}
 
+void DialogHost::releaseResources() {
+    // 资源唯一释放点：WM_DESTROY（窗口已不存在）与 close 幂等兜底共用。
+    // 句柄全部置空，之后任何成员访问都是「未打开态」语义
+    hwnd_ = nullptr;
+    prevFocus_ = nullptr;
+    if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
+    if (messageFont_) { DeleteObject(messageFont_); messageFont_ = nullptr; }
+    active_ = false;
+    owner_ = nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// 模态显示（决策类确认框）
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 模态期间禁用宿主兄弟弹层（A4 / A4b 共用助手；接口说明见头文件）
+// ---------------------------------------------------------------------------
+
+namespace {
+struct OwnedPopupScan {
+    HWND owner = nullptr;
+    HWND except = nullptr;
+    std::vector<HWND> disabled;
+};
+
+BOOL CALLBACK DisableOwnedPopupsProc(HWND w, LPARAM lp) {
+    auto* scan = reinterpret_cast<OwnedPopupScan*>(lp);
+    if (w == scan->except) return TRUE;
+    if (GetWindow(w, GW_OWNER) != scan->owner) return TRUE;
+    if (!IsWindowVisible(w) || !IsWindowEnabled(w)) return TRUE;
+    if (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_NOACTIVATE) return TRUE;
+    scan->disabled.push_back(w);
+    EnableWindow(w, FALSE);
+    return TRUE;
+}
+}  // namespace
+
+std::vector<HWND> DisableOwnedPopups(HWND owner, HWND except) {
+    OwnedPopupScan scan{owner, except, {}};
+    if (owner && IsWindow(owner)) {
+        EnumThreadWindows(GetCurrentThreadId(), &DisableOwnedPopupsProc,
+                          reinterpret_cast<LPARAM>(&scan));
+    }
+    return std::move(scan.disabled);
+}
+
+void RestoreOwnedPopups(const std::vector<HWND>& disabled) {
+    for (HWND w : disabled) {
+        if (IsWindow(w)) EnableWindow(w, TRUE);
+    }
+}
+
+int DialogHost::showModal(HWND owner, const DialogSpec& spec) {
+    if (active_ || !owner || !IsWindow(owner) || spec.buttons.empty()) {
+        return spec.escId;
+    }
+    if (!RegisterDialogWindowClass()) return spec.escId;
+
+    modal_ = true;
+    onClosed_ = nullptr;
+    disabledSiblings_.clear();
+    // 模态：禁用宿主（其子窗口输入一并失效）→ 创建并激活弹层
+    EnableWindow(owner, FALSE);
+    if (!createDialog(owner, spec, kDialogClassName)) {
+        EnableWindow(owner, TRUE);  // 创建失败：回滚宿主使能
+        modal_ = false;
+        return spec.escId;
+    }
+    const HWND ownerKept = owner_;
+    // A4：兄弟弹层一并禁用（枚举于本窗口创建之后，自身经 except 排除；与组装层
+    // 系统文件对话框共用同一助手，A4b）
+    disabledSiblings_ = DisableOwnedPopups(ownerKept, hwnd_);
+    if (onOpened) onOpened();  // 内部同步 close() 安全：其下以 active_ 判定
     MSG msg{};
-    while (!done_) {
+    while (active_) {
         const BOOL r = GetMessageW(&msg, nullptr, 0, 0);
         if (r <= 0) {
-            if (r == 0) PostQuitMessage(static_cast<int>(msg.wParam));  // WM_QUIT 透传外层
+            if (r == 0) {
+                PostQuitMessage(static_cast<int>(msg.wParam));  // WM_QUIT 透传外层
+                exitReason_ = ExitReason::Quit;
+            }
             break;
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
+    // 收尾：窗口若仍在（WM_QUIT 中断）由自身销毁；随后恢复宿主 → 兄弟弹层 →
+    // 激活归还。宿主被系统销毁导致的退出（owned 窗口先于宿主 WM_DESTROY 收到
+    // WM_DESTROY）不触碰宿主、不 drain、不触发 onModalEnded（宿主已在消亡）
     if (hwnd_ && IsWindow(hwnd_)) {
+        selfDestroy_ = true;
         DestroyWindow(hwnd_);
     }
-    hwnd_ = nullptr;
-    if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
-    if (messageFont_) { DeleteObject(messageFont_); messageFont_ = nullptr; }
-    EnableWindow(owner_, TRUE);
-    SetActiveWindow(owner_);  // 激活归还（输入焦点由组装层按需定向）
-    owner_ = nullptr;
-    active_ = false;
-    return result_;
+    releaseResources();  // 幂等兜底
+    const bool systemDestroyed = exitReason_ == ExitReason::System;
+    if (!systemDestroyed) {
+        if (IsWindow(ownerKept)) EnableWindow(ownerKept, TRUE);
+        RestoreOwnedPopups(disabledSiblings_);
+        if (IsWindow(ownerKept)) SetActiveWindow(ownerKept);  // 激活归还（输入焦点由组装层按需定向）
+    }
+    disabledSiblings_.clear();
+    modal_ = false;
+    const int result = result_;
+    if (!systemDestroyed) {
+        drain();  // 本实例在模态期间入队的提示
+        if (onModalEnded) onModalEnded();
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// 非模态提示
+// ---------------------------------------------------------------------------
+
+void DialogHost::show(HWND owner, const DialogSpec& spec, std::function<void(int id)> onClosed) {
+    // 入口守卫：无效 owner / 空按钮丢弃
+    if (!owner || !IsWindow(owner) || spec.buttons.empty()) return;
+    if (active_ || !IsWindowEnabled(owner)) {
+        // 已有提示在显示，或宿主正被模态框禁用（模态结束由 onModalEnded → drain）
+        queue_.push_back(Entry{owner, spec, std::move(onClosed)});
+        return;
+    }
+    showNotice(owner, spec, std::move(onClosed));
+}
+
+void DialogHost::showNotice(HWND owner, const DialogSpec& spec, std::function<void(int)> onClosed) {
+    if (!RegisterNoticeWindowClass()) return;
+    modal_ = false;
+    onClosed_ = std::move(onClosed);
+    prevFocus_ = GetFocus();  // 关闭时归还
+    if (!createDialog(owner, spec, kNoticeClassName)) {
+        onClosed_ = nullptr;
+        return;
+    }
+    if (onOpened) onOpened();  // 其后不再访问 hwnd_（onOpened 内同步 close() 安全）
+}
+
+void DialogHost::close() {
+    if (!active_) return;
+    close(spec_.escId);
+}
+
+void DialogHost::drain() {
+    if (draining_) return;  // 重入：外层循环继续
+    draining_ = true;
+    while (!active_ && !queue_.empty()) {
+        if (!IsWindow(queue_.front().owner)) {
+            queue_.pop_front();  // 宿主已销毁：作废
+            continue;
+        }
+        if (!IsWindowEnabled(queue_.front().owner)) break;  // 模态期间：等待
+        Entry entry = std::move(queue_.front());
+        queue_.pop_front();
+        showNotice(entry.owner, entry.spec, std::move(entry.onClosed));
+    }
+    draining_ = false;
+}
+
+void DialogHost::finishNotice(int result) {
+    // 用户动作关闭：先取出回调与焦点信息（回调内可能再次 show），销毁窗口
+    //（WM_DESTROY 释放资源）→ 幂等兜底 → 状态复位 → 焦点归还 → 回调 → drain
+    const HWND owner = owner_;
+    const HWND prev = prevFocus_;
+    std::function<void(int)> cb = std::move(onClosed_);
+    onClosed_ = nullptr;
+    if (dragging_) endDrag();
+    if (hwnd_ && IsWindow(hwnd_)) {
+        selfDestroy_ = true;
+        DestroyWindow(hwnd_);
+    }
+    releaseResources();  // 幂等兜底：active_=false、owner_=nullptr
+    if (prev && IsWindow(prev)) {
+        SetFocus(prev);  // 回到提示弹出前的焦点（通常是编辑器）
+    } else if (owner && IsWindow(owner)) {
+        SetActiveWindow(owner);
+    }
+    if (cb) cb(result);
+    drain();
+}
+
+void DialogHost::onThemeChanged() {
+    if (!active_ || !hwnd_ || !IsWindow(hwnd_)) return;
+    SetImmersiveDark(hwnd_, IsDarkTheme());
+    // 绘制层经 CurrentPalette 动态取色：整窗重绘即可
+    RedrawWindow(hwnd_, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 void DialogHost::buildLayout() {
@@ -219,10 +408,22 @@ void DialogHost::buildLayout() {
     }
 }
 
+// 窗口过程统一出口：按钮/Enter/Esc/WM_CLOSE 均经此。模态 → 销毁窗口结束循环
+//（宿主/弹层恢复与 onModalEnded 在 showModal 收尾）；提示 → finishNotice
 void DialogHost::close(int result) {
+    if (!active_) return;
     result_ = result;
-    if (dragging_) endDrag();
-    done_ = true;
+    lastResult_ = result;
+    exitReason_ = ExitReason::User;
+    if (modal_) {
+        if (dragging_) endDrag();
+        if (hwnd_ && IsWindow(hwnd_)) {
+            selfDestroy_ = true;
+            DestroyWindow(hwnd_);  // WM_DESTROY 释放资源，active_ 变假 → 模态循环退出
+        }
+        return;
+    }
+    finishNotice(result);
 }
 
 void DialogHost::endDrag() {
@@ -320,6 +521,7 @@ LRESULT DialogHost::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (pressed < static_cast<int>(layout_.buttons.size()) &&
                 PtInRect(&layout_.buttons[static_cast<size_t>(pressed)], pt)) {
                 close(spec_.buttons[static_cast<size_t>(pressed)].id);
+                // close 同步销毁了窗口：其后不再访问 this
             } else {
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -332,6 +534,11 @@ LRESULT DialogHost::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
         const UINT vk = static_cast<UINT>(wp);
+        if (msg == WM_SYSKEYDOWN && vk == VK_F4) {
+            // Alt+F4（仅以 WM_SYSKEYDOWN 形态到达）：交 DefWindowProc 触发 WM_CLOSE
+            // → 下方 Esc 语义关闭（决策 A10；本过程此前吞掉全部按键致 Alt+F4 失效）
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         if (vk == VK_ESCAPE) {
             close(spec_.escId);
         } else if (vk == VK_RETURN) {
@@ -355,15 +562,26 @@ LRESULT DialogHost::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GETDLGCODE:
         return DLGC_WANTALLKEYS;
     case WM_CLOSE:
-        close(spec_.escId);  // Alt+F4/系统关闭：按 Esc 语义退出（防模态循环悬挂）
+        close(spec_.escId);  // Alt+F4/系统关闭：Esc 语义
         return 0;
     case WM_ACTIVATEAPP:
-        // 应用失活：仅结束拖动（对话框保持——错误框可被切走查看）
+        // 应用失活：仅结束拖动（弹窗保持——错误框可被切走查看）
         if (wp == 0 && dragging_) endDrag();
         return 0;
-    case WM_DESTROY:
-        done_ = true;  // 窗口不复存在：无条件结束模态循环（防御）
+    case WM_DESTROY: {
+        // 自身 close 发起：仅释放资源（模态收尾 / finishNotice 继续后续步骤）；
+        // 否则为宿主退出（系统先销毁 owned 窗口）：静默——不回调、不 SetFocus、
+        // 不 SetActiveWindow，队列作废
+        const bool self = selfDestroy_;
+        selfDestroy_ = false;
+        if (!self) exitReason_ = ExitReason::System;
+        releaseResources();
+        if (!self) {
+            onClosed_ = nullptr;
+            queue_.clear();
+        }
         return 0;
+    }
     default:
         if (msg >= WM_APP && msg <= WM_APP + 9) return 0;  // 与 MenuHost 测试通道兼容
         return DefWindowProcW(hwnd, msg, wp, lp);

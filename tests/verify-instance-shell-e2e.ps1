@@ -19,8 +19,8 @@ param(
 #     （tests/test_platform.cpp：SelectPrimaryWindow 注入 + TryForwardToPrimary
 #     真实无窗口域 → false），e2e 层不模拟。
 #   TC-I03 命令行参数（D2）：多文件 / 含空格 / 中文路径启动（--headless）→
-#     dump 断言按序打开、激活末位、内容正确；不存在文件 → 打开失败弹错误框
-#     （模态：WM_CLOSE 被拒 + dump 仍响应 + 不产生文档），强杀清理。
+#     dump 断言按序打开、激活末位、内容正确；不存在文件 → 打开失败弹非模态错误
+#     提示（dump 仍响应且 uiLocked=false + 不产生文档 + WM_CLOSE 正常退出退出码 0）。
 #   TC-I10 便携模式（D5）：exe 复制到临时目录 + qcnote.portable 标记 → 启动
 #     （--headless，无 --userdir：单实例不参与）→ 断言 ini 与 drafts/ 落 exe
 #     旁（Ctrl+N + 键入 → 1s 防抖草稿落盘）；删标记 → 启动（--userdir）→
@@ -319,21 +319,25 @@ try {
         'I03/相对路径启动 → 绝对化打开（去重/会话持久化基础）'
     Stop-AppForce $p3r
 
-    # 不存在文件：打开失败弹错误框（模态）——不崩溃、不产生文档、dump 仍响应、
-    # WM_CLOSE 被拒（模态语义），强杀清理
+    # 不存在文件：打开失败弹非模态错误提示——不崩溃、不产生文档、dump 仍响应
+    # （uiLocked=false，主窗口可用），WM_CLOSE 正常退出（退出码 0）
     $u03b = Join-Path $TempRoot 'i03b-user'
     $missing = Join-Path $TempRoot '不存在的 文件-自测.txt'
     $p3b = Start-App $u03b @($missing)
     $main3b = Wait-MainWindow $p3b
     $d = Get-DumpJson $main3b
-    Assert-Cond 'I03/不存在文件：无文档产生 + dump 仍响应（错误框模态中）' `
-        ($null -ne $d -and $d.documents.Count -eq 0) `
-        ("docs={0}" -f $(if ($d) { $d.documents.Count } else { -1 }))
+    Assert-Cond 'I03/不存在文件：无文档产生 + dump 仍响应（错误提示不锁窗）' `
+        ($null -ne $d -and $d.documents.Count -eq 0 -and
+         $null -ne $d.dialogs -and (-not $d.dialogs.uiLocked) -and $d.dialogs.mainEnabled) `
+        ("docs={0} uiLocked={1} mainEnabled={2}" -f `
+         $(if ($d) { $d.documents.Count } else { -1 }), $d.dialogs.uiLocked, $d.dialogs.mainEnabled)
     [QcE2e]::SendMessage($main3b, $WM_CLOSE_MSG, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
-    Start-Sleep -Milliseconds 400
-    Assert-Cond 'I03/不存在文件：模态错误框期间 WM_CLOSE 被拒（进程存活）' `
-        (-not $p3b.HasExited) ("exited={0}" -f $p3b.HasExited)
-    Stop-AppForce $p3b
+    if (-not $p3b.WaitForExit(10000)) {
+        if (-not $p3b.HasExited) { $p3b.Kill() }
+        throw 'I03/不存在文件：WM_CLOSE 后 10s 未退出'
+    }
+    Assert-Cond 'I03/不存在文件：非模态错误提示下 WM_CLOSE 正常退出（退出码 0）' `
+        ($p3b.HasExited -and $p3b.ExitCode -eq 0) ("exitCode={0}" -f $p3b.ExitCode)
 
     # ================================================================
     Write-Host "`n=== TC-I10 便携模式（qcnote.portable 标记切换落点）==="
